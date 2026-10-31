@@ -1,0 +1,70 @@
+{
+  "active_total": 200,
+  "batch_count": 1,
+  "batches": [
+    {
+      "active_count": 200,
+      "active_universe": {
+        "model_count": 200,
+        "schema_version": "afdb.universe.v1",
+        "sha256": "f0353b588cbbfc0565bbf0efcdcae46e90348228a8260b46fb80effaf734da98"
+      },
+      "batch_id": "b000",
+      "batch_root": "b000",
+      "download_failures": {
+        "definitive": 0,
+        "reasons": {
+          "definitive": {},
+          "transient": {}
+        },
+        "transient_accepted": 0
+      },
+      "excluded_count": 0,
+      "global_rank_end": 200,
+      "global_rank_start": 1,
+      "min_model_plddt": 70.0,
+      "universe": {
+        "model_count": 200,
+        "schema_version": "afdb.universe.v1",
+        "sha256": "f0353b588cbbfc0565bbf0efcdcae46e90348228a8260b46fb80effaf734da98"
+      }
+    }
+  ],
+  "batches_with_accepted_transient_failures": [],
+  "dataset_schema_version": "afdb.production-dataset.manifest.v1",
+  "download_failures": {
+    "definitive": 0,
+    "transient_accepted": 0
+  },
+  "excluded_total": 0,
+  "global_active_universe": {
+    "model_count": 200,
+    "schema_version": "afdb.universe.v1",
+    "sha256": "f0353b588cbbfc0565bbf0efcdcae46e90348228a8260b46fb80effaf734da98"
+  },
+  "min_model_plddt": 70.0,
+  "paths_relative_to": "the directory of this manifest",
+  "production_universe_manifest": {
+    "model_count": 7361656,
+    "model_universe_sha256": "3f69135c74fd82415f1cf16c151898c66e41406be606c6334736ce59c80b6654",
+    "path": "../universe_official/production_universe_manifest.json",
+    "sha256": "76a33a4e9947ed4d0097b7dbb5974f4847f1066c9d0cccb1d40fe6441a22df5d",
+    "universe": {
+      "model_count": 7361656,
+      "schema_version": "afdb.universe.v1",
+      "sha256": "a9dd7fdcb100b5d15efc3d98d15f21f346f5b2af127153c62e4c6c6660b96d09"
+    }
+  },
+  "requested_total": 200,
+  "source_commit": "v0.2.0",
+  "training_shard_count": 1,
+  "training_shards": [
+    {
+      "batch_id": "b000",
+      "file_size_bytes": 3520564,
+      "path": "b000/final/training_backbone_shards/backbone-00000.parquet",
+      "row_count": 200,
+      "sha256": "c76d39f66a68044c7dbf1fe0e5c2e4e277881a22275f7c1b11b1d4d4c3bee820"
+    }
+  ]
+}

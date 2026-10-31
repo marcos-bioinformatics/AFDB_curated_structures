@@ -1,0 +1,33 @@
+{
+  "active_model_count": 200,
+  "active_universe": {
+    "model_count": 200,
+    "schema_version": "afdb.universe.v1",
+    "sha256": "f0353b588cbbfc0565bbf0efcdcae46e90348228a8260b46fb80effaf734da98"
+  },
+  "backbone_schema_version": 4,
+  "canonical_order": "global_rank ASC: the production universe rank, SHA256('20260809\\t' + model_id) ASC, model_id ASC",
+  "coordinate_dtype": "list<element: list<element: float>>",
+  "order_column": "global_rank",
+  "parent_universe": {
+    "model_count": 200,
+    "schema_version": "afdb.universe.v1",
+    "sha256": "f0353b588cbbfc0565bbf0efcdcae46e90348228a8260b46fb80effaf734da98"
+  },
+  "plddt_dtype": "list<float32>",
+  "schema_version": "afdb.training-backbone.manifest.v1",
+  "shard_count": 1,
+  "shards": [
+    {
+      "file_size_bytes": 3520564,
+      "global_rank_first": 1,
+      "global_rank_last": 200,
+      "path": "training_backbone_shards/backbone-00000.parquet",
+      "row_count": 200,
+      "sha256": "c76d39f66a68044c7dbf1fe0e5c2e4e277881a22275f7c1b11b1d4d4c3bee820"
+    }
+  ],
+  "total_rows": 200,
+  "training_models_per_backbone_shard": 5000,
+  "unique_model_ids": 200
+}

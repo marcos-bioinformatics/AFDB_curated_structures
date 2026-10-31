@@ -1,0 +1,40 @@
+# Lint and tests on pushes to main and on pull requests (a branch with a pull request runs once,
+# for the pull request), in the conda environment of environment.yml (Python 3.11, mkdssp,
+# MMseqs2 and Foldseek, so the split integration test runs too). The tests use no network.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        # A login shell activates the micromamba environment in every step.
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v6.1.0
+      - uses: mamba-org/setup-micromamba@v3.2.1
+        with:
+          environment-file: environment.yml
+          cache-environment: true
+      - name: Install the package
+        run: pip install -e ".[dev,pae]"
+      - name: ruff format
+        run: ruff format --check .
+      - name: ruff check
+        run: ruff check .
+      - name: pytest
+        # -rs lists the reasons of skipped tests.
+        run: pytest -q -rs

@@ -1,0 +1,291 @@
+cff-version: 1.2.0
+message: >-
+  If you use this software, please cite it as below, together with the resources it builds on
+  (references).
+type: software
+title: afdb-curated-structures
+abstract: >-
+  A reproducible pipeline that builds a non-redundant, high-quality training-structure dataset
+  from AlphaFold DB v6: it selects models from the AlphaFold DB Foldseek clusters, downloads and
+  parses their mmCIF files with per-model and per-residue metadata, and assigns a
+  train/val/test split by cluster with a sequence and structure leakage audit.
+authors:
+  - alias: marcos-bioinformatics
+version: 0.2.0
+license: MIT
+repository-code: "https://github.com/marcos-bioinformatics/afdb-curated-structures"
+keywords:
+  - AlphaFold DB
+  - protein structure
+  - dataset
+  - Foldseek
+  - train/test split
+  - deep learning
+references:
+  - type: article
+    title: Highly accurate protein structure prediction with AlphaFold
+    authors:
+      - family-names: Jumper
+        given-names: John
+      - family-names: Evans
+        given-names: Richard
+      - family-names: Pritzel
+        given-names: Alexander
+      - family-names: Green
+        given-names: Tim
+      - family-names: Figurnov
+        given-names: Michael
+      - family-names: Ronneberger
+        given-names: Olaf
+      - family-names: Tunyasuvunakool
+        given-names: Kathryn
+      - family-names: Bates
+        given-names: Russ
+      - family-names: Žídek
+        given-names: Augustin
+      - family-names: Potapenko
+        given-names: Anna
+      - family-names: Bridgland
+        given-names: Alex
+      - family-names: Meyer
+        given-names: Clemens
+      - family-names: Kohl
+        given-names: Simon A. A.
+      - family-names: Ballard
+        given-names: Andrew J.
+      - family-names: Cowie
+        given-names: Andrew
+      - family-names: Romera-Paredes
+        given-names: Bernardino
+      - family-names: Nikolov
+        given-names: Stanislav
+      - family-names: Jain
+        given-names: Rishub
+      - family-names: Adler
+        given-names: Jonas
+      - family-names: Back
+        given-names: Trevor
+      - family-names: Petersen
+        given-names: Stig
+      - family-names: Reiman
+        given-names: David
+      - family-names: Clancy
+        given-names: Ellen
+      - family-names: Zielinski
+        given-names: Michal
+      - family-names: Steinegger
+        given-names: Martin
+      - family-names: Pacholska
+        given-names: Michalina
+      - family-names: Berghammer
+        given-names: Tamas
+      - family-names: Bodenstein
+        given-names: Sebastian
+      - family-names: Silver
+        given-names: David
+      - family-names: Vinyals
+        given-names: Oriol
+      - family-names: Senior
+        given-names: Andrew W.
+      - family-names: Kavukcuoglu
+        given-names: Koray
+      - family-names: Kohli
+        given-names: Pushmeet
+      - family-names: Hassabis
+        given-names: Demis
+    journal: Nature
+    volume: 596
+    issue: "7873"
+    start: 583
+    end: 589
+    year: 2021
+    doi: 10.1038/s41586-021-03819-2
+  - type: article
+    title: >-
+      AlphaFold Protein Structure Database in 2024: providing structure coverage for over 214
+      million protein sequences
+    authors:
+      - family-names: Varadi
+        given-names: Mihaly
+      - family-names: Bertoni
+        given-names: Damian
+      - family-names: Magana
+        given-names: Paulyna
+      - family-names: Paramval
+        given-names: Urmila
+      - family-names: Pidruchna
+        given-names: Ivanna
+      - family-names: Radhakrishnan
+        given-names: Malarvizhi
+      - family-names: Tsenkov
+        given-names: Maxim
+      - family-names: Nair
+        given-names: Sreenath
+      - family-names: Mirdita
+        given-names: Milot
+      - family-names: Yeo
+        given-names: Jingi
+      - family-names: Kovalevskiy
+        given-names: Oleg
+      - family-names: Tunyasuvunakool
+        given-names: Kathryn
+      - family-names: Laydon
+        given-names: Agata
+      - family-names: Židek
+        given-names: Augustin
+      - family-names: Tomlinson
+        given-names: Hamish
+      - family-names: Hariharan
+        given-names: Dhavanthi
+      - family-names: Abrahamson
+        given-names: Josh
+      - family-names: Green
+        given-names: Tim
+      - family-names: Jumper
+        given-names: John
+      - family-names: Birney
+        given-names: Ewan
+      - family-names: Steinegger
+        given-names: Martin
+      - family-names: Hassabis
+        given-names: Demis
+      - family-names: Velankar
+        given-names: Sameer
+    journal: Nucleic Acids Research
+    volume: 52
+    issue: D1
+    start: D368
+    end: D375
+    year: 2024
+    doi: 10.1093/nar/gkad1011
+  - type: article
+    title: Clustering predicted structures at the scale of the known protein universe
+    authors:
+      - family-names: Barrio-Hernandez
+        given-names: Inigo
+      - family-names: Yeo
+        given-names: Jingi
+      - family-names: Jänes
+        given-names: Jürgen
+      - family-names: Mirdita
+        given-names: Milot
+      - family-names: Gilchrist
+        given-names: Cameron L. M.
+      - family-names: Wein
+        given-names: Tanita
+      - family-names: Varadi
+        given-names: Mihaly
+      - family-names: Velankar
+        given-names: Sameer
+      - family-names: Beltrao
+        given-names: Pedro
+      - family-names: Steinegger
+        given-names: Martin
+    journal: Nature
+    volume: 622
+    issue: "7983"
+    start: 637
+    end: 645
+    year: 2023
+    doi: 10.1038/s41586-023-06510-w
+  - type: article
+    title: Fast and accurate protein structure search with Foldseek
+    authors:
+      - family-names: Kempen
+        name-particle: van
+        given-names: Michel
+      - family-names: Kim
+        given-names: Stephanie S.
+      - family-names: Tumescheit
+        given-names: Charlotte
+      - family-names: Mirdita
+        given-names: Milot
+      - family-names: Lee
+        given-names: Jeongjae
+      - family-names: Gilchrist
+        given-names: Cameron L. M.
+      - family-names: Söding
+        given-names: Johannes
+      - family-names: Steinegger
+        given-names: Martin
+    journal: Nature Biotechnology
+    volume: 42
+    issue: "2"
+    start: 243
+    end: 246
+    year: 2024
+    doi: 10.1038/s41587-023-01773-0
+  - type: article
+    title: MMseqs2 enables sensitive protein sequence searching for the analysis of massive data sets
+    authors:
+      - family-names: Steinegger
+        given-names: Martin
+      - family-names: Söding
+        given-names: Johannes
+    journal: Nature Biotechnology
+    volume: 35
+    issue: "11"
+    start: 1026
+    end: 1028
+    year: 2017
+    doi: 10.1038/nbt.3988
+  - type: article
+    title: >-
+      Dictionary of protein secondary structure: pattern recognition of hydrogen-bonded and
+      geometrical features
+    authors:
+      - family-names: Kabsch
+        given-names: Wolfgang
+      - family-names: Sander
+        given-names: Christian
+    journal: Biopolymers
+    volume: 22
+    issue: "12"
+    start: 2577
+    end: 2637
+    year: 1983
+    doi: 10.1002/bip.360221211
+  - type: article
+    title: "DSSP 4: FAIR annotation of protein secondary structure"
+    authors:
+      - family-names: Hekkelman
+        given-names: Maarten L.
+      - family-names: Álvarez Salmoral
+        given-names: Daniel
+      - family-names: Perrakis
+        given-names: Anastassis
+      - family-names: Joosten
+        given-names: Robbie P.
+    journal: Protein Science
+    volume: 34
+    issue: "8"
+    start: e70208
+    year: 2025
+    doi: 10.1002/pro.70208
+  - type: article
+    title: "GEMMI: A library for structural biology"
+    authors:
+      - family-names: Wojdyr
+        given-names: Marcin
+    journal: Journal of Open Source Software
+    volume: 7
+    issue: "73"
+    start: 4200
+    year: 2022
+    doi: 10.21105/joss.04200
+  - type: article
+    title: "MONSSTER: a method for folding globular proteins with a small number of distance restraints"
+    authors:
+      - family-names: Skolnick
+        given-names: Jeffrey
+      - family-names: Kolinski
+        given-names: Andrzej
+      - family-names: Ortiz
+        given-names: Angel R.
+    journal: Journal of Molecular Biology
+    volume: 265
+    issue: "2"
+    start: 217
+    end: 241
+    year: 1997
+    doi: 10.1006/jmbi.1996.0720

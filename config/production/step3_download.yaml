@@ -1,0 +1,50 @@
+project_root: ../..
+# The conservative policy of afdb batch prepare (docs/OPERATIONS.md, download rate-limit policy):
+# 2 connections and the API fallback at 1 request per second. Every key here is read; the keys of
+# older configs without effect (afdb.config.IGNORED_KEYS) still load, with a warning.
+fixed_concurrency: 2
+continue_on_permanent_failure: true
+
+inputs:
+  model_level: data/parquet/step2_member_models.parquet
+  member_level: data/parquet/step2_members.parquet
+  step2_manifest: data/manifests/step2_manifest.json
+
+full_manifest: data/parquet/step3_download_manifest.parquet
+full_ids_tsv: data/exports/step3b_full_download_ids.tsv
+full_state: state/step3b/full_download_state.sqlite
+
+direct_download:
+  connect_timeout_seconds: 15
+  read_timeout_seconds: 180
+  total_timeout_seconds: 240
+  max_attempts: 5
+  backoff_base_seconds: 1
+  backoff_max_seconds: 32
+  user_agent: afdb-curated-structures/0.2.0 (+https://github.com/marcos-bioinformatics/afdb-curated-structures)
+  minimum_response_bytes: 500
+
+api_fallback:
+  enabled: true
+  base_url: https://alphafold.ebi.ac.uk/api/prediction
+  requests_per_second: 1
+
+rate_limit:
+  min_interval_seconds: 0.5
+  backoff_base_seconds: 5
+  max_cooldown_seconds: 300
+  max_429_retries: 20
+
+# shard_characters must be 2: the parse and the split read the CIF files from that layout.
+storage:
+  root: data/raw/afdb_cif/cif_raw
+  shard_characters: 2
+
+# Free disk needed: max(minimum_free_disk_gb, pending models x disk_bytes_per_model x disk_safety_factor).
+resources:
+  disk_bytes_per_model: 300000
+  disk_safety_factor: 2
+  minimum_free_disk_gb: 1
+
+output:
+  parquet_compression: zstd

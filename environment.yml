@@ -1,0 +1,42 @@
+# Conda environment for afdb-curated-structures (Linux x86-64): Python 3.11, the Python
+# dependencies of pyproject.toml at the exact versions the test suite was validated with, and the
+# external executables of the pipeline, pinned too. Create it, then install the package into it:
+#   conda env create -f environment.yml
+#   conda activate afdb
+#   pip install -e .
+#
+# pyproject.toml declares compatible ranges; this file is the validated lock. The Python
+# dependencies come from conda-forge, not pip, so pip install -e . finds them satisfied. With pip
+# wheels of the C++ libraries (pyarrow, duckdb, gemmi), importing one of them before sqlite3 can
+# load the system libstdc++, older than the one conda-forge's sqlite and ICU need, and
+# `import sqlite3` then fails with "version `CXXABI_1.3.15' not found". Built against the
+# environment's own libstdc++, they load that one.
+name: afdb
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - python=3.11
+  - pip
+  # [project.dependencies] of pyproject.toml (conda-forge names python-duckdb and pyyaml).
+  - python-duckdb==1.5.2
+  - gemmi==0.7.3
+  - httpx==0.28.1
+  - numpy==1.26.4
+  - pandas==2.2.2
+  - psutil==7.2.2
+  - pyarrow==24.0.0
+  - pyyaml==6.0.1
+  - tqdm==4.67.3
+  # The optional [pae] extra (afdb step4, afdb batch pae).
+  - ijson==3.5.1
+  # mkdssp (DSSP >= 4, mmCIF input): secondary structure in afdb step3 parse-cif (dssp block).
+  # 4.5.8 is the last conda-forge DSSP built against numpy 1.x; 4.6 needs numpy 2.
+  - dssp==4.5.8
+  # MMseqs2 and Foldseek: the sequence and structure leakage audit of afdb split.
+  - mmseqs2==18.8cc5c
+  - foldseek==10.941cd33
+  # The [dev] extra: test suite and formatter/linter.
+  - pytest==9.1.1
+  - ruff==0.17.3

@@ -1,0 +1,103 @@
+[build-system]
+requires = ["setuptools==80.10.2"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "afdb-curated-structures"
+# The version is afdb.__version__ (src/afdb/__init__.py), its only definition.
+dynamic = ["version"]
+description = "Non-redundant, high-quality AlphaFold DB v6 training structures with metadata and a leakage-audited split"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "NOTICE"]
+authors = [
+  { name = "marcos-bioinformatics", email = "66175463+marcos-bioinformatics@users.noreply.github.com" },
+]
+# The test suite passes on Python 3.11 (environment.yml) and 3.12.
+requires-python = ">=3.11,<3.13"
+keywords = ["AlphaFold DB", "protein structure", "dataset", "Foldseek", "train/test split", "deep learning"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Science/Research",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+# External requirement, not a Python package: DSSP >= 4 (the mkdssp executable), run by
+# afdb step3 parse-cif for the secondary structure metadata. Install it with environment.yml
+# (conda-forge dssp) or the system package (apt install dssp); dssp.enabled: false in the
+# parse config parses without it.
+# Compatible ranges: each lower bound is the version the test suite was validated with (the exact
+# versions are pinned in environment.yml); an upper bound only where the next major version has
+# documented breaking changes (numpy 2, pandas 3).
+dependencies = [
+  "duckdb>=1.5.2",
+  "gemmi>=0.7.3",
+  "httpx>=0.28.1",
+  "numpy>=1.26.4,<2",
+  "pandas>=2.2.2,<3",
+  "psutil>=7.2.2",
+  "pyarrow>=24.0.0",
+  "PyYAML>=6.0.1",
+  "tqdm>=4.67.3",
+]
+
+[project.optional-dependencies]
+# Optional step 4: PAE download and parsing (afdb.pae).
+pae = [
+  "ijson>=3.5.1",
+]
+# Development: the test suite and the formatter/linter (ruff format --check, ruff check). ruff stays
+# within 0.17: its minor versions change the formatting and the rules.
+dev = [
+  "pytest>=9.1.1",
+  "ruff>=0.17.3,<0.18",
+]
+
+[project.urls]
+Homepage = "https://github.com/marcos-bioinformatics/afdb-curated-structures"
+Repository = "https://github.com/marcos-bioinformatics/afdb-curated-structures"
+Issues = "https://github.com/marcos-bioinformatics/afdb-curated-structures/issues"
+
+[project.scripts]
+afdb = "afdb.cli:main"
+
+[tool.pytest.ini_options]
+markers = [
+  "integration: integration tests across multiple AFDB components",
+  "offline_smoke: offline Step 3 smoke tests with synthetic local transport",
+]
+
+[tool.ruff]
+# 110 rather than 100: the strings, comments and help texts were written to about 110 columns;
+# at 100, ruff format wraps some 1,200 more lines and leaves about 110 long strings to split by hand.
+line-length = 110
+target-version = "py311"
+# First-party for isort: the package (src) and the test modules that other tests import
+# (test_pae, test_production_universe...).
+src = ["src", "tests/unit"]
+
+[tool.ruff.lint]
+select = [
+  "E",    # pycodestyle errors
+  "F",    # pyflakes
+  "W",    # pycodestyle warnings
+  "I",    # isort
+  "B",    # flake8-bugbear
+  "UP",   # pyupgrade
+  "SIM",  # flake8-simplify
+  "C4",   # flake8-comprehensions
+]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.dynamic]
+version = {attr = "afdb.__version__"}
+
+[tool.setuptools.packages.find]
+where = ["src"]

@@ -1,0 +1,80 @@
+{
+  "active_universe": {
+    "model_count": 200,
+    "schema_version": "afdb.universe.v1",
+    "sha256": "f0353b588cbbfc0565bbf0efcdcae46e90348228a8260b46fb80effaf734da98"
+  },
+  "batch_id": "b000",
+  "compact_csv_path": "final/afdb_cif_only_model_metadata_compact.csv.gz",
+  "download_summary": {
+    "failure": 0,
+    "success": 200
+  },
+  "excluded_count": 0,
+  "exclusions_path": "final/cif_only_exclusions.parquet",
+  "global_rank_end": 200,
+  "global_rank_start": 1,
+  "hashes": {
+    "compact_csv": "220c282caeea4cbc9ba9fd56282835293961edb62bd71a4e959c7247670f1f0f",
+    "exclusions": "17b8b85ee548630e12016996b154f4036849e8eb701cf629f93aab3e6ad76f71",
+    "metadata_parquet": "21c9a6dce9f7edf814a8c13a2f2a6505cf01a40dd0f7f1abc7d7ad8e8b488aa6",
+    "provenance": "168d49dc7337764544732414e5df1c7807ad4d9133d1e3aefc2a552f1c4e6ca2",
+    "selection": "fd13aa2ef5f1dd329a871d639ea73e34694357ebbe2fd9c4761a1fef61717faa",
+    "step2_manifest": "8c55df6c92704f8e978446aaf28d97b2f0a39566b4da9e71ba46db5fdf24e0c5",
+    "step3_member_input": "8a586e9535ef1a3c957536aa47578da1710298c342eb9ce7e3bf516a7fa82c6b",
+    "step3_model_input": "11ba4418fc37c24cf82026159b5afe05d4da81562743bda90229d96712092332",
+    "training_backbone_manifest": "4a6fbc47ad8a8fc939bb86b8be84759e7f65f2264c5df92958d8481b4cd3739b"
+  },
+  "metadata_parquet_path": "final/afdb_cif_only_model_metadata_full.parquet",
+  "min_model_plddt": 70.0,
+  "parse_summary": {
+    "failure": 0,
+    "output_written": 200,
+    "parsed_ok": 200,
+    "parsed_with_warnings": 0
+  },
+  "paths": {
+    "cif_only_config": "config/cif_only_export.yaml",
+    "download_config": "config/step3_download.yaml",
+    "parse_config": "config/step3_parse.yaml",
+    "selection": "batch_selection.parquet",
+    "step2_manifest": "input/step2_manifest.json",
+    "step3_member_input": "input/step2_members.parquet",
+    "step3_model_input": "input/step2_member_models.parquet"
+  },
+  "permanent_failures": {
+    "download": 0,
+    "download_classes": {
+      "definitive": {
+        "count": 0,
+        "reasons": {}
+      },
+      "transient": {
+        "count": 0,
+        "reasons": {}
+      }
+    },
+    "parse": 0,
+    "total": 0,
+    "transient_accepted": false
+  },
+  "production_universe": {
+    "model_count": 7361656,
+    "schema_version": "afdb.universe.v1",
+    "sha256": "a9dd7fdcb100b5d15efc3d98d15f21f346f5b2af127153c62e4c6c6660b96d09"
+  },
+  "production_universe_path": "../../universe_official/afdb_production_model_universe_avgplddt_gt85.parquet",
+  "production_universe_path_is_provenance_only": true,
+  "production_universe_sha256": "3f69135c74fd82415f1cf16c151898c66e41406be606c6334736ce59c80b6654",
+  "provenance_path": "final/provenance.parquet",
+  "requested_count": 200,
+  "schema_version": "afdb.production-batch.manifest.v1",
+  "status": "COMPLETE",
+  "training_backbone_manifest_path": "final/training_backbone_manifest.json",
+  "training_model_count": 200,
+  "universe": {
+    "model_count": 200,
+    "schema_version": "afdb.universe.v1",
+    "sha256": "f0353b588cbbfc0565bbf0efcdcae46e90348228a8260b46fb80effaf734da98"
+  }
+}

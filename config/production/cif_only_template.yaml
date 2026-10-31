@@ -1,0 +1,35 @@
+schema_version: afdb.cif-only.production-config.v1
+
+# This portable template documents the defaults used by afdb batch prepare.
+# The generated Step 3 YAML files are rooted in each marked batch workspace.
+production_universe:
+  cluster_filter:
+    rep_plddt_min_exclusive: 90
+    avg_plddt_min_exclusive: 85
+  model_length_min_inclusive: 40
+  model_length_max_inclusive: 1200
+  ranking_seed: 20260809
+
+download:
+  concurrency: 2
+  resume: true
+
+parse:
+  workers: 8
+  models_per_output_shard: 200
+  coordinate_dtype: float32
+  # Secondary structure metadata: mkdssp (DSSP >= 4) must be installed while enabled.
+  dssp:
+    enabled: true
+    executable: mkdssp
+    timeout_seconds: 120
+
+training_export:
+  policy: parsed_ok_only
+  # PARSED_OK models with mean pLDDT below this are excluded from training (LOW_MODEL_PLDDT).
+  min_model_plddt: 70.0
+  training_models_per_backbone_shard: 5000
+  plddt_dtype: float32
+
+# Worker counts are not optimized for the future host. Benchmark these there.
+future_worker_benchmark_candidates: [8, 12, 16, 20, 24]

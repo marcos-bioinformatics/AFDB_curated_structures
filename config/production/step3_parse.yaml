@@ -1,0 +1,41 @@
+project_root: ../..
+# Every key here is read; the keys of older configs without effect (afdb.config.IGNORED_KEYS)
+# still load, with a warning.
+
+inputs:
+  model_level: data/parquet/step2_member_models.parquet
+  full_download_manifest: data/parquet/step3_download_manifest.parquet
+  full_download_state: state/step3b/full_download_state.sqlite
+  cif_raw_root: data/raw/afdb_cif/cif_raw
+
+parallel:
+  start_method: spawn
+  default_max_workers_laptop: 8
+  # One worker task parses and writes one canonical shard of this many models.
+  models_per_output_shard: 200
+  max_tasks_per_child: 1000
+
+# Consecutive CA-CA and C-N distances outside [min, max] (Angstrom) are intrachain breaks
+# (INTRACHAIN_BREAKS); the CA contacts are counted within the cutoff and from the separation.
+# The separation sets only the total (ca_contacts_8A); the short, medium and long range columns
+# use the CASP ranges 6-11, 12-23 and >= 24, with CA atoms (CASP uses CB).
+qc:
+  ca_ca_min_warning: 2.5
+  ca_ca_max_warning: 4.5
+  c_n_min_warning: 1.0
+  c_n_max_warning: 1.8
+  ca_contact_cutoff_angstrom: 8.0
+  ca_contact_min_sequence_separation: 3
+
+output:
+  parquet_compression: zstd
+  coordinate_dtype: float32
+
+# Secondary structure as metadata (afdb.dssp), never a filter: DSSP 8-state codes per residue
+# (dssp_ss8 in the backbone shards) and helix/strand/coil fractions per model. With enabled: true
+# a missing mkdssp (DSSP >= 4) is a configuration error; a model on which DSSP fails or times out
+# keeps null DSSP fields and its dssp_status, and is not excluded.
+dssp:
+  enabled: true
+  executable: mkdssp
+  timeout_seconds: 120
