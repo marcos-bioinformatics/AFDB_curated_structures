@@ -261,7 +261,8 @@ def test_invalid_plddt_length_fails(tmp_path: Path) -> None:
 
 def test_no_pae_dependency() -> None:
     # export.py also holds the CIF-only export, which rejects pae_ columns by name.
-    source = inspect.getsource(export._load_active_and_parent) + inspect.getsource(compact_training_backbones)
+    functions = (export._load_active_and_parent, export._locate_backbones, compact_training_backbones)
+    source = "".join(inspect.getsource(function) for function in functions)
     assert "step4" not in source.lower()
     assert "pae" not in source.lower()
     imported = [

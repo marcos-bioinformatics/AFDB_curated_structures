@@ -11,7 +11,7 @@ from typing import Any
 
 import pandas as pd
 import pyarrow as pa
-import pyarrow.dataset as ds
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from .config import sha256_file, write_json
@@ -204,67 +204,56 @@ def _validate_backbone_schema(
         raise error(f"backbone plddt must be list<float32>: {path}: {plddt}")
 
 
-# CIF-only export: Step 3C metadata -> active (PARSED_OK) metadata and exclusions.
-def _canonical_selection(selection: pd.DataFrame) -> pd.DataFrame:
-    frame = selection.copy()
-    if "accession" not in frame:
-        if "entry_id" not in frame:
-            raise RuntimeError("selection lacks both accession and entry_id")
-        frame.insert(frame.columns.get_loc("model_id") + 1, "accession", frame.entry_id)
-    missing = [column for column in MODEL_RECORD_FIELDS if column not in frame]
-    if missing:
-        raise RuntimeError(f"selection canonical fields missing: {missing}")
-    return frame
+def _locate_backbones(
+    paths: list[Path],
+    active_lengths: Mapping[str, int],
+    parent_ids: set[str],
+    error: type[RuntimeError] = RuntimeError,
+) -> dict[str, tuple[Path, int]]:
+    """The shard and the row of every backbone of the canonical Step 3C shards.
 
-
-def _scan_backbones(
-    backbone_dir: Path,
-    requested_lengths: Mapping[str, int],
-    active_ids: set[str],
-) -> dict[str, Any]:
-    paths = sorted(backbone_dir.glob("part-*.parquet"))
-    if active_ids and not paths:
-        raise RuntimeError(f"no Step 3C backbone shards found: {backbone_dir}")
-    seen: set[str] = set()
-    active_seen: set[str] = set()
-    rows = 0
+    Checked on the way: the columns and the pLDDT type of each shard, one row per model_id, every
+    model_id in the parent universe, the backbone schema version, and for every active model a
+    backbone whose pLDDT has the length of the model.
+    """
+    locations: dict[str, tuple[Path, int]] = {}
     for path in paths:
-        _validate_backbone_schema(pq.read_schema(path), path)
-        scanner = ds.dataset(path, format="parquet").scanner(
-            columns=["model_id", "backbone_schema_version", "plddt"],
-            batch_size=1024,
-        )
-        for batch in scanner.to_batches():
-            ids = batch.column("model_id").to_pylist()
-            versions = batch.column("backbone_schema_version").to_pylist()
-            plddt = batch.column("plddt")
-            for index, (raw_id, version) in enumerate(zip(ids, versions, strict=True)):
-                model_id = str(raw_id)
-                if model_id in seen:
-                    raise RuntimeError(f"duplicate model_id in backbone shards: {model_id}")
-                seen.add(model_id)
-                rows += 1
-                if model_id not in requested_lengths:
-                    raise RuntimeError(f"backbone model_id outside requested universe: {model_id}")
-                if type(version) is not int or version != BACKBONE_SCHEMA_VERSION:
-                    raise RuntimeError(
-                        f"wrong backbone schema version for {model_id}: {version!r}; "
-                        f"required {BACKBONE_SCHEMA_VERSION}"
-                    )
-                if model_id in active_ids:
-                    length = len(plddt[index].as_py())
-                    if length != int(requested_lengths[model_id]):
-                        raise RuntimeError(
-                            f"residue pLDDT length mismatch: {model_id}: "
-                            f"observed={length} expected={requested_lengths[model_id]}"
-                        )
-                    active_seen.add(model_id)
-    missing_active = sorted(active_ids - active_seen)
-    if missing_active:
-        raise RuntimeError(f"active models missing backbone rows: {missing_active[:20]}")
-    return {"backbone_rows": rows, "active_backbone_rows": len(active_seen), "backbone_shards": len(paths)}
+        _validate_backbone_schema(pq.read_schema(path), path, error)
+        table = pq.read_table(path, columns=["model_id", "backbone_schema_version", "plddt"])
+        ids = table.column("model_id").to_pylist()
+        versions = table.column("backbone_schema_version").to_pylist()
+        lengths = pc.list_value_length(table.column("plddt")).to_pylist()
+        for index, (raw_id, version, length) in enumerate(zip(ids, versions, lengths, strict=True)):
+            model_id = str(raw_id)
+            if model_id in locations:
+                raise error(f"duplicate model_id in backbone shards: {model_id}")
+            if model_id not in parent_ids:
+                raise error(f"backbone model_id outside parent universe: {model_id}")
+            if type(version) is not int or version != BACKBONE_SCHEMA_VERSION:
+                raise error(
+                    f"wrong backbone schema version for {model_id}: {version!r}; "
+                    f"required {BACKBONE_SCHEMA_VERSION}"
+                )
+            if model_id in active_lengths and length != active_lengths[model_id]:
+                raise error(
+                    f"residue pLDDT length mismatch: {model_id}: "
+                    f"observed={length} expected={active_lengths[model_id]}"
+                )
+            locations[model_id] = (path, index)
+    missing = sorted(active_lengths.keys() - locations.keys())
+    if missing:
+        raise error(f"active models missing backbone rows: {missing[:20]}")
+    return locations
 
 
+def _active_lengths(active: pd.DataFrame) -> dict[str, int]:
+    return {
+        str(row.model_id): int(row.model_length)
+        for row in active[["model_id", "model_length"]].itertuples(index=False)
+    }
+
+
+# CIF-only export: Step 3C metadata -> active (PARSED_OK) metadata and exclusions.
 def _read_optional_state(path: Path | None, table: str) -> pd.DataFrame:
     if path is None:
         return pd.DataFrame()
@@ -303,39 +292,24 @@ def check_min_model_plddt(value: Any) -> float:
     return float(value)
 
 
+def _state_reasons(states: pd.DataFrame, context: str, prefix: str) -> pd.DataFrame:
+    """model_id and the state, error type and error message of a download or parse state table,
+    named <prefix>_state, <prefix>_error_type and <prefix>_error_message; no rows without a state."""
+    names = {name: f"{prefix}_{name}" for name in ("state", "error_type", "error_message")}
+    if not len(states):
+        return pd.DataFrame(columns=["model_id", *names.values()])
+    _assert_unique_model_ids(states, context)
+    return states.loc[:, ["model_id", *names]].rename(columns=names)
+
+
 def _build_exclusions(
     full: pd.DataFrame,
     downloads: pd.DataFrame,
     parses: pd.DataFrame,
     low_plddt: frozenset[str] = frozenset(),
 ) -> pd.DataFrame:
-    download_columns = ["model_id", "state", "error_type", "error_message"]
-    if len(downloads):
-        _assert_unique_model_ids(downloads, "download state")
-        download = downloads.loc[:, download_columns].rename(
-            columns={
-                "state": "download_state",
-                "error_type": "download_error_type",
-                "error_message": "download_error_message",
-            }
-        )
-    else:
-        download = pd.DataFrame(
-            columns=["model_id", "download_state", "download_error_type", "download_error_message"]
-        )
-    if len(parses):
-        _assert_unique_model_ids(parses, "parse state")
-        parse = parses.loc[:, ["model_id", "state", "error_type", "error_message"]].rename(
-            columns={
-                "state": "cif_parse_state",
-                "error_type": "cif_parse_error_type",
-                "error_message": "cif_parse_error_message",
-            }
-        )
-    else:
-        parse = pd.DataFrame(
-            columns=["model_id", "cif_parse_state", "cif_parse_error_type", "cif_parse_error_message"]
-        )
+    download = _state_reasons(downloads, "download state", "download")
+    parse = _state_reasons(parses, "parse state", "cif_parse")
     low = full.model_id.astype(str).isin(low_plddt)
     base = full.loc[
         ~full.cif_parse_status.eq("PARSED_OK") | low,
@@ -353,20 +327,19 @@ def _build_exclusions(
     download_failure = ~base.download_state.fillna("").eq(DOWNLOADED) | base.cif_parse_status.eq(
         "FILE_MISSING"
     )
-    parse_failure = base.cif_parse_status.eq("PARSE_FAILED")
-    warning = base.cif_parse_status.eq("PARSED_WITH_WARNINGS")
+    parse_failure = ~download_failure & base.cif_parse_status.eq("PARSE_FAILED")
+    warning = ~download_failure & base.cif_parse_status.eq("PARSED_WITH_WARNINGS")
     base.loc[download_failure, "exclusion_stage"] = "download"
-    base.loc[download_failure, "exclusion_reason"] = base.loc[
-        download_failure, "download_error_type"
-    ].combine_first(base.loc[download_failure, "cif_parse_reason_codes"])
-    base.loc[~download_failure & parse_failure, "exclusion_stage"] = "parse"
-    base.loc[~download_failure & parse_failure, "exclusion_reason"] = base.loc[
-        ~download_failure & parse_failure, "cif_parse_error_type"
-    ].combine_first(base.loc[~download_failure & parse_failure, "cif_parse_reason_codes"])
-    base.loc[~download_failure & ~parse_failure & warning, "exclusion_stage"] = "training_policy"
-    base.loc[~download_failure & ~parse_failure & warning, "exclusion_reason"] = base.loc[
-        ~download_failure & ~parse_failure & warning, "cif_parse_reason_codes"
-    ]
+    # A failure takes the error type its state recorded; without one, the parse reason codes.
+    for failure, error_type in (
+        (download_failure, "download_error_type"),
+        (parse_failure, "cif_parse_error_type"),
+    ):
+        base.loc[failure, "exclusion_reason"] = base.loc[failure, error_type].combine_first(
+            base.loc[failure, "cif_parse_reason_codes"]
+        )
+    base.loc[warning, "exclusion_stage"] = "training_policy"
+    base.loc[warning, "exclusion_reason"] = base.loc[warning, "cif_parse_reason_codes"]
     # PARSED_OK models under min_model_plddt: the training policy is their only exclusion reason.
     low = base.model_id.astype(str).isin(low_plddt)
     base.loc[low, "exclusion_stage"] = "training_policy"
@@ -411,7 +384,10 @@ def export_cif_only(
     carry no name or time.
     """
     min_model_plddt = check_min_model_plddt(min_model_plddt)
-    selection = _canonical_selection(pd.read_parquet(selection_path))
+    selection = pd.read_parquet(selection_path)
+    missing = [column for column in MODEL_RECORD_FIELDS if column not in selection]
+    if missing:
+        raise RuntimeError(f"selection canonical fields missing: {missing}")
     models = pd.read_parquet(model_metadata_path)
     _assert_unique_model_ids(selection, "selection")
     _assert_unique_model_ids(models, "model metadata")
@@ -424,15 +400,10 @@ def export_cif_only(
         columns={column: f"cif_{column}" for column in additional}
     )
     full_requested = selection.merge(step3, on="model_id", how="left", validate="one_to_one")
-    if "cif_parse_status" not in full_requested:
-        raise RuntimeError("Step 3 model metadata lacks parse_status")
-    if "cif_download_state" not in full_requested:
-        full_requested["cif_download_state"] = full_requested.cif_parse_status.map(
-            lambda value: "PERMANENT_FAILURE" if value == "FILE_MISSING" else "DOWNLOADED_UNPARSED"
-        )
+    for column in ("parse_status", "download_state", "plddt_mean"):
+        if f"cif_{column}" not in full_requested:
+            raise RuntimeError(f"Step 3 model metadata lacks {column}")
     parsed_ok = full_requested.loc[full_requested.cif_parse_status.eq("PARSED_OK")]
-    if "cif_plddt_mean" not in full_requested:
-        raise RuntimeError("Step 3 model metadata lacks plddt_mean")
     if parsed_ok.cif_plddt_mean.isna().any():
         raise RuntimeError(
             "PARSED_OK models without plddt_mean: "
@@ -452,11 +423,17 @@ def export_cif_only(
     if not len(active):
         raise RuntimeError("active training universe must be non-empty")
     active_universe = universe_fingerprint(active.model_id)
-    requested_lengths = {
-        str(row.model_id): int(row.model_length)
-        for row in selection[["model_id", "model_length"]].itertuples(index=False)
+    backbone_paths = sorted(backbone_dir.glob("part-*.parquet"))
+    if not backbone_paths:
+        raise RuntimeError(f"no Step 3C backbone shards found: {backbone_dir}")
+    backbones = _locate_backbones(
+        backbone_paths, _active_lengths(active), set(selection.model_id.astype(str))
+    )
+    backbone_summary = {
+        "backbone_rows": len(backbones),
+        "active_backbone_rows": len(active),
+        "backbone_shards": len(backbone_paths),
     }
-    backbone_summary = _scan_backbones(backbone_dir, requested_lengths, set(active.model_id.astype(str)))
     download_path, parse_path = _state_paths(batch_root, download_state_path, parse_state_path)
     downloads = _read_optional_state(download_path, "downloads")
     parses = _read_optional_state(parse_path, "parses")
@@ -501,9 +478,7 @@ def export_cif_only(
             compact_rows = sum(1 for _ in handle) - 1
         if compact_rows != len(active):
             raise RuntimeError("compact CSV row count mismatch")
-        download_success = int(
-            full_requested.get("cif_download_state", pd.Series(dtype=str)).eq(DOWNLOADED).sum()
-        )
+        download_success = int(full_requested.cif_download_state.eq(DOWNLOADED).sum())
         if len(downloads):
             download_success = int(downloads.state.eq(DOWNLOADED).sum())
         parsed_ok = int(full_requested.cif_parse_status.eq("PARSED_OK").sum())
@@ -634,11 +609,6 @@ def compact_training_backbones(
     active, active_universe, parent, parent_ids = _load_active_and_parent(
         active_metadata_path, exclusions_path
     )
-    active_lengths = {
-        str(row.model_id): int(row.model_length)
-        for row in active[["model_id", "model_length"]].itertuples(index=False)
-    }
-    active_ids = set(active_lengths)
     ranked = active.assign(model_id=active.model_id.astype(str)).sort_values(TRAINING_ORDER_COLUMN)
     ordered_active_ids = ranked.model_id.tolist()
     rank_of = dict(
@@ -652,41 +622,11 @@ def compact_training_backbones(
     paths = sorted(canonical_backbone_dir.glob("*.parquet"), key=lambda item: item.name)
     if not paths:
         raise TrainingBackboneCompactionError(f"no canonical backbone shards found: {canonical_backbone_dir}")
-    locations: dict[str, tuple[Path, int]] = {}
-    reference_schema: pa.Schema | None = None
-    for path in paths:
-        schema = pq.read_schema(path)
-        _validate_backbone_schema(schema, path, TrainingBackboneCompactionError)
-        if reference_schema is None:
-            reference_schema = schema
-        elif not schema.remove_metadata().equals(reference_schema.remove_metadata()):
+    reference_schema = pq.read_schema(paths[0])
+    for path in paths[1:]:
+        if not pq.read_schema(path).remove_metadata().equals(reference_schema.remove_metadata()):
             raise TrainingBackboneCompactionError(f"canonical backbone schema mismatch: {path}")
-        table = pq.read_table(path, columns=["model_id", "backbone_schema_version", "plddt"])
-        ids = table.column("model_id").to_pylist()
-        versions = table.column("backbone_schema_version").to_pylist()
-        plddt = table.column("plddt")
-        for index, (raw_id, version) in enumerate(zip(ids, versions, strict=True)):
-            model_id = str(raw_id)
-            if model_id in locations:
-                raise TrainingBackboneCompactionError(
-                    f"duplicate model_id across canonical backbone shards: {model_id}"
-                )
-            if model_id not in parent_ids:
-                raise TrainingBackboneCompactionError(
-                    f"extra inactive model_id outside parent universe: {model_id}"
-                )
-            if type(version) is not int or version != BACKBONE_SCHEMA_VERSION:
-                raise TrainingBackboneCompactionError(
-                    f"wrong backbone schema version for {model_id}: {version!r}"
-                )
-            if model_id in active_ids and len(plddt[index].as_py()) != active_lengths[model_id]:
-                raise TrainingBackboneCompactionError(f"active plddt length mismatch: {model_id}")
-            locations[model_id] = (path, index)
-    missing = sorted(active_ids - locations.keys())
-    if missing:
-        raise TrainingBackboneCompactionError(
-            f"active model_id missing from canonical backbone shards: {missing[:20]}"
-        )
+    locations = _locate_backbones(paths, _active_lengths(active), parent_ids, TrainingBackboneCompactionError)
 
     final_shards = output_dir / "training_backbone_shards"
     final_manifest = output_dir / "training_backbone_manifest.json"
