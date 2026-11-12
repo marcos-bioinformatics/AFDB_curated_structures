@@ -408,8 +408,8 @@ rebuilds its two tables, which needs an empty PAE storage). Outputs and counts a
 COMPLETE `pae_manifest.json` makes the command a no-op.
 
 The steps can also be run by hand with `afdb step4 prepare-pae|download-pae|parse-pae --config
-...` (`--resume`, `--retry-failed`, `--overwrite` as in `--help`); the download and parse then
-need `PAE_FULL_DOWNLOAD_APPROVED=YES` and `PAE_FULL_PARSE_APPROVED=YES` in the environment.
+...` (`--resume`, `--retry-failed`, `--overwrite` as in `--help`); run this way, the download
+and the parse start at once, without the `--yes` confirmation of `afdb batch pae`.
 
 ## Configuration files
 

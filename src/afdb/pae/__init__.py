@@ -18,7 +18,6 @@ import hashlib
 import json
 import os
 from collections.abc import Callable, Mapping
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +25,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from ..clusters import utc_now
 from ..config import (
     ConfigurationError,
     IntegrityError,
@@ -43,9 +43,7 @@ IDENTITY_KEY = b"afdb.pae.identity"
 FILES_BASE = "https://alphafold.ebi.ac.uk/files"
 SHARD_CHARACTERS = 2
 VALIDATED = "PAE_DOWNLOADED_VALIDATED"
-DOWNLOAD_FAILED = ("PERMANENT_FAILURE", "VALIDATION_FAILED")
-# The step commands need these variables set to YES; afdb batch pae --yes approves its own run.
-APPROVAL = {"download": "PAE_FULL_DOWNLOAD_APPROVED", "parse": "PAE_FULL_PARSE_APPROVED"}
+DOWNLOAD_FAILED = ("PERMANENT_FAILURE",)
 
 
 def require_pae_extra() -> None:
@@ -84,10 +82,6 @@ def pae_path(root: Path, model_id: str, model_version: str | int) -> Path:
 
 def direct_pae_url(model_id: str, model_version: str | int) -> str:
     return f"{FILES_BASE}/{model_id}-predicted_aligned_error_v{model_version}.json"
-
-
-def utc_now() -> str:
-    return datetime.now(UTC).isoformat()
 
 
 def load_step(config: str | Path, command: str) -> tuple[dict[str, Any], Path, Path]:

@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import math
 import os
-import sqlite3
 import traceback
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -186,7 +185,7 @@ def _prepare(configs: Configs) -> tuple[str, dict[str, Any]]:
 def _download(configs: Configs) -> tuple[str, dict[str, Any]]:
     from .download import run
 
-    summary = run(configs["download"][0], resume=True, approved=True)
+    summary = run(configs["download"][0], resume=True)
     metrics = summary["metrics"]
     counts = {
         "download_status": summary["status"],
@@ -204,7 +203,7 @@ def _download(configs: Configs) -> tuple[str, dict[str, Any]]:
 def _parse(configs: Configs) -> tuple[str, dict[str, Any]]:
     from .parse import run
 
-    report = run(configs["parse"][0], resume=True, approved=True)
+    report = run(configs["parse"][0], resume=True)
     counts = {
         "parse_status": report["status"],
         "pae_output_written": report["output_written"],
@@ -265,17 +264,13 @@ def _output_lines(document: Mapping[str, Any]) -> list[str]:
 
 # Dry run: what a real run would write, download and parse, without writing or network.
 def _validated_downloads(batch_root: Path) -> int:
+    from .download import DownloadState
+
     path = batch_root / DOWNLOAD_STATE
     if not path.is_file():
         return 0
-    # A file URI built by pathlib, so that '?', '#' or '%' in the path stay part of it.
-    connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
-    try:
-        return int(
-            connection.execute("SELECT count(*) FROM downloads WHERE state=?", (VALIDATED,)).fetchone()[0]
-        )
-    finally:
-        connection.close()
+    with DownloadState(path, readonly=True) as state:
+        return state.counts().get(VALIDATED, 0)
 
 
 def _plan(batch_root: Path, configs: Configs, states: Mapping[str, str], approved: bool) -> list[str]:
@@ -284,7 +279,7 @@ def _plan(batch_root: Path, configs: Configs, states: Mapping[str, str], approve
     document = configs["prepare"][1]
     statuses, maximum, _ = settings(document)
     frame = pq.read_table(batch_root / document["input_step3c"], columns=list(INPUT_COLUMNS)).to_pandas()
-    eligibility, _, _ = evaluate_eligibility(frame, allowed_parse_statuses=statuses, max_model_length=maximum)
+    eligibility = evaluate_eligibility(frame, allowed_parse_statuses=statuses, max_model_length=maximum)
     eligible = int(eligibility.pre_pae_eligible.sum())
     excluded = {
         str(reason): int(count)

@@ -28,17 +28,21 @@ from ..export import LEGACY_PROVENANCE_COLUMNS, PROVENANCE_COLUMNS
 PAE_SCHEMA_VERSION = 1
 MODEL_ARROW_SCHEMA_VERSION = 1
 RESIDUE_ARROW_SCHEMA_VERSION = 1
-SEPARATION_BINS = (
-    "sep_0",
-    "sep_1_2",
-    "sep_3_5",
-    "sep_6_11",
-    "sep_12_23",
-    "sep_24_47",
-    "sep_48_95",
-    "sep_96_191",
-    "sep_192_plus",
+# The sequence-separation bands (name, lowest and highest |i - j|) and the thresholds (A) of the
+# fractions: of the whole matrix, and of the off-diagonal, the bands and the long range.
+SEPARATION = (
+    ("sep_0", 0, 0),
+    ("sep_1_2", 1, 2),
+    ("sep_3_5", 3, 5),
+    ("sep_6_11", 6, 11),
+    ("sep_12_23", 12, 23),
+    ("sep_24_47", 24, 47),
+    ("sep_48_95", 48, 95),
+    ("sep_96_191", 96, 191),
+    ("sep_192_plus", 192, 10**12),
 )
+THRESHOLDS = (2, 5, 10, 15, 20, 25, 30)
+BAND_THRESHOLDS = (5, 10, 15, 20)
 RESIDUE_ARRAY_FIELDS = (
     "row_mean_pae",
     "row_min_pae",
@@ -98,16 +102,16 @@ def _model_fields() -> list[pa.Field]:
         "pae_q95",
         "pae_q99",
     ]
-    floats += [f"fraction_pae_le_{value}" for value in (2, 5, 10, 15, 20, 25, 30)]
-    floats += [f"fraction_offdiag_pae_le_{value}" for value in (5, 10, 15, 20)]
-    for prefix in ("pae_diagonal_", "pae_offdiag_", *(f"pae_{name}_" for name in SEPARATION_BINS)):
+    floats += [f"fraction_pae_le_{value}" for value in THRESHOLDS]
+    floats += [f"fraction_offdiag_pae_le_{value}" for value in BAND_THRESHOLDS]
+    for prefix in ("pae_diagonal_", "pae_offdiag_", *(f"pae_{name}_" for name, _, _ in SEPARATION)):
         fields.append(pa.field(prefix + "count", pa.int64(), nullable=False))
         floats += [prefix + suffix for suffix in ("mean", "std", "min", "max")]
         if prefix.startswith("pae_sep_"):
-            floats += [f"{prefix}fraction_le_{value}" for value in (5, 10, 15, 20)]
+            floats += [f"{prefix}fraction_le_{value}" for value in BAND_THRESHOLDS]
     fields.append(pa.field("pae_long_range_count", pa.int64(), nullable=False))
     floats += [f"pae_long_range_{suffix}" for suffix in ("mean", "std", "min", "max", "q25", "median", "q75")]
-    floats += [f"pae_long_range_fraction_le_{value}" for value in (5, 10, 15, 20)]
+    floats += [f"pae_long_range_fraction_le_{value}" for value in BAND_THRESHOLDS]
     return fields + [pa.field(name, pa.float64()) for name in floats]
 
 

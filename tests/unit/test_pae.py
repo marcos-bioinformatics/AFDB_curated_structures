@@ -155,7 +155,7 @@ def downloaded_project(root: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[dic
     afdb.api["PC"] = [
         {"modelEntityId": "AF-PC-F1", "latestVersion": 4, "paeDocUrl": direct_pae_url("AF-PC-F1", "4")}
     ]
-    download.run(configs["download"], approved=True)
+    download.run(configs["download"])
     return configs, afdb
 
 
@@ -280,7 +280,7 @@ def test_altered_or_incomplete_outputs_are_refused(tmp_path: Path) -> None:
     with pytest.raises(IntegrityError, match="changed after prepare-pae wrote it"):
         prepare.run(configs["prepare"])
     with pytest.raises(IntegrityError, match="not the manifest prepare-pae wrote"):
-        download.run(configs["download"], approved=True)
+        download.run(configs["download"])
     (tmp_path / MANIFEST).unlink()
     with pytest.raises(IntegrityError, match="only one of"):
         prepare.run(configs["prepare"])
@@ -399,32 +399,28 @@ def test_download_validates_stores_and_resumes(tmp_path: Path, monkeypatch: pyte
     assert sha256_file(stored) == results.loc["AF-PA-F1", "gzip_sha256"]
     assert pd.read_csv(tmp_path / "data/exports/step4b_pae_full_download_results.csv").shape == (3, 35)
     with pytest.raises(PreflightBlocked, match="--resume"):
-        download.run(configs["download"], approved=True)
+        download.run(configs["download"])
     # A resume re-validates the stored files: the damaged one is downloaded again, the failure is kept.
     Path(results.loc["AF-PB-F1", "local_path"]).write_bytes(gzip.compress(b"[]"))
     afdb.requests.clear()
-    summary = download.run(configs["download"], approved=True, resume=True)
+    summary = download.run(configs["download"], resume=True)
     assert afdb.requests == [urls["AF-PB-F1"]]
     assert (summary["metrics"]["successes"], summary["metrics"]["skipped_resume"]) == (1, 2)
     # --retry-failed retries the permanent failures.
     afdb.serve(DOWNLOAD_ROWS[2], pae_document(matrix(5)))
-    summary = download.run(configs["download"], approved=True, resume=True, retry_failed=True)
+    summary = download.run(configs["download"], resume=True, retry_failed=True)
     assert (summary["status"], summary["validated"], summary["metrics"]["successes"]) == ("PASS", 3, 1)
 
 
-def test_download_needs_approval_and_refuses_other_code(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_download_refuses_other_code(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     row = valid_row("AF-PA-F1", 3)
     configs = make_project(tmp_path, [row])
     prepare.run(configs["prepare"])
-    with pytest.raises(PreflightBlocked, match="PAE_FULL_DOWNLOAD_APPROVED"):
-        download.run(configs["download"])
     OfflineAfdb(monkeypatch).serve(row, pae_document(matrix(3)))
-    assert download.run(configs["download"], approved=True)["status"] == "PASS"
-    monkeypatch.setattr(download, "source_code_fingerprint", lambda: "f" * 64)
+    assert download.run(configs["download"])["status"] == "PASS"
+    monkeypatch.setattr(download, "source_fingerprint", lambda files: "f" * 64)
     with pytest.raises(IntegrityError, match="another source_code_sha256"):
-        download.run(configs["download"], approved=True, resume=True)
+        download.run(configs["download"], resume=True)
 
 
 def test_source_fingerprint_follows_the_installed_files(
@@ -501,9 +497,7 @@ def test_parse_metrics_match_a_direct_computation(tmp_path: Path) -> None:
 
 def test_parse_joins_step3_and_resumes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     configs, _ = downloaded_project(tmp_path, monkeypatch)
-    with pytest.raises(PreflightBlocked, match="PAE_FULL_PARSE_APPROVED"):
-        parse.run(configs["parse"])
-    report = parse.run(configs["parse"], approved=True)
+    report = parse.run(configs["parse"])
     assert [report[key] for key in ("status", "output_written", "input_unavailable", "parse_failed")] == [
         "PASS WITH WARNINGS",
         2,
@@ -548,17 +542,17 @@ def test_parse_joins_step3_and_resumes(tmp_path: Path, monkeypatch: pytest.Monke
     stray = tmp_path / MODEL_SHARDS / "batch-00009-generation-stray-model.parquet"
     stray.write_bytes(b"uncommitted")
     with pytest.raises(PreflightBlocked, match="--resume"):
-        parse.run(configs["parse"], approved=True)
-    assert parse.run(configs["parse"], approved=True, resume=True)["parsed_this_run"] == 0
+        parse.run(configs["parse"])
+    assert parse.run(configs["parse"], resume=True)["parsed_this_run"] == 0
     assert all(pq.read_table(tmp_path / path).equals(table) for path, table in before.items())
     assert not stray.exists()
     shard = next((tmp_path / MODEL_SHARDS).glob("batch-*.parquet"))
     shard.write_bytes(shard.read_bytes() + b"\0")
     with pytest.raises(IntegrityError, match="committed PAE shard"):
-        parse.run(configs["parse"], approved=True, resume=True)
-    monkeypatch.setattr(parse, "source_code_fingerprint", lambda: "f" * 64)
+        parse.run(configs["parse"], resume=True)
+    monkeypatch.setattr(parse, "source_fingerprint", lambda files: "f" * 64)
     with pytest.raises(IntegrityError, match="another source_code_sha256"):
-        parse.run(configs["parse"], approved=True, resume=True)
+        parse.run(configs["parse"], resume=True)
 
 
 def test_parse_failures_are_reported_and_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -567,14 +561,14 @@ def test_parse_failures_are_reported_and_retried(tmp_path: Path, monkeypatch: py
     original = stored.read_bytes()
     stored.write_bytes(original[:-4] + b"\0\0\0\0")
     with pytest.raises(RuntimeFailure, match="1 PAE files failed to parse"):
-        parse.run(configs["parse"], approved=True)
+        parse.run(configs["parse"])
     failures = pd.read_csv(tmp_path / FAILURES)
     assert failures[["model_id", "reason_code", "exception"]].values.tolist() == [
         ["AF-PB-F1", "ValueError", "PAE_GZIP_SHA256_MISMATCH"]
     ]
     assert not any((tmp_path / path).exists() for path in OUTPUTS)
     stored.write_bytes(original)
-    report = parse.run(configs["parse"], approved=True, resume=True, retry_failed=True)
+    report = parse.run(configs["parse"], resume=True, retry_failed=True)
     assert (report["output_written"], report["parse_failed"]) == (2, 0)
     assert not (tmp_path / FAILURES).exists() and all((tmp_path / path).is_file() for path in OUTPUTS)
 

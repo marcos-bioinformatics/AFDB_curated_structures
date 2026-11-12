@@ -39,7 +39,6 @@ from ..config import (
 from ..state import _State
 from ..universe import read_universe
 from . import (
-    APPROVAL,
     DOWNLOAD_FAILED,
     VALIDATED,
     bind_identity,
@@ -52,11 +51,14 @@ from . import (
     write_csv,
 )
 from .outputs import (
+    BAND_THRESHOLDS,
     MODEL_ARROW_SCHEMA_VERSION,
     MODEL_SCHEMA_FINGERPRINT,
     PAE_SCHEMA_VERSION,
     RESIDUE_ARROW_SCHEMA_VERSION,
     RESIDUE_SCHEMA_FINGERPRINT,
+    SEPARATION,
+    THRESHOLDS,
     build_outputs,
     remove_orphan_shards,
     write_shards,
@@ -79,26 +81,9 @@ DOWNLOAD_COLUMNS = (
     "pae_n_values",
     "max_pae",
 )
-SEPARATION = (
-    ("sep_0", 0, 0),
-    ("sep_1_2", 1, 2),
-    ("sep_3_5", 3, 5),
-    ("sep_6_11", 6, 11),
-    ("sep_12_23", 12, 23),
-    ("sep_24_47", 24, 47),
-    ("sep_48_95", 48, 95),
-    ("sep_96_191", 96, 191),
-    ("sep_192_plus", 192, 10**12),
-)
-THRESHOLDS = (2, 5, 10, 15, 20, 25, 30)
-BAND_THRESHOLDS = (5, 10, 15, 20)
 RESIDUE_THRESHOLDS = (5, 10, 15)
 # Long range |i - j| >= 24, as CASP and the long_range CA contacts of afdb.geometry.
 LONG_RANGE = 24
-
-
-def source_code_fingerprint() -> str:
-    return source_fingerprint(SOURCE_FILES)
 
 
 class _Stat:
@@ -560,16 +545,9 @@ def _parse_pending(
     return parsed
 
 
-def run(
-    config: str | Path, *, resume: bool = False, retry_failed: bool = False, approved: bool = False
-) -> dict[str, Any]:
+def run(config: str | Path, *, resume: bool = False, retry_failed: bool = False) -> dict[str, Any]:
     """Parse the downloaded PAE files (resuming from the state) and write the outputs; returns the report."""
     cfg, root, config = load_step(config, "step4_parse")
-    if not approved:
-        raise PreflightBlocked(
-            f"the PAE parse needs approval: {APPROVAL['parse']}=YES "
-            "(afdb batch pae --yes sets it for its own run)"
-        )
     workers, batch_size = nested(cfg, "fixed_workers"), nested(cfg, "batch_size")
     if any(
         isinstance(value, bool) or not isinstance(value, int) or value < 1 for value in (workers, batch_size)
@@ -603,7 +581,7 @@ def run(
             "download_results_sha256": sha256_file(paths["download_results"]),
             "cif_metadata_sha256": sha256_file(paths["cif_metadata"]),
             "config_sha256": sha256_file(config),
-            "source_code_sha256": source_code_fingerprint(),
+            "source_code_sha256": source_fingerprint(SOURCE_FILES),
         }
         if paths["state_path"].exists() and not resume:
             raise PreflightBlocked(f"{paths['state_path']} exists: pass --resume to continue it")

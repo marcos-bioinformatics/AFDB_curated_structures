@@ -46,7 +46,6 @@ from ..download import RETRYABLE_STATUS, ApiFallbackResolver, AsyncRateLimiter, 
 from ..state import _State
 from ..universe import UNIVERSE_KEY
 from . import (
-    APPROVAL,
     DOWNLOAD_FAILED,
     IDENTITY_KEY,
     VALIDATED,
@@ -64,74 +63,59 @@ from . import (
 PIPELINE_VERSION = "step4b-pae-full-downloader-2.0.0"
 # Relative to the installed afdb package (afdb.pae.source_fingerprint).
 SOURCE_FILES = ("pae/__init__.py", "pae/download.py", "config.py", "download.py", "state.py", "universe.py")
-
-
-def source_code_fingerprint() -> str:
-    return source_fingerprint(SOURCE_FILES)
-
-
 ACTIVE = ("DIRECT_DOWNLOADING", "API_RESOLVING", "FALLBACK_DOWNLOADING")
 FALLBACK_STATUS = {404, 410, 422} | RETRYABLE_STATUS
 RETRYABLE_BODY = ("EMPTY_RESPONSE", "INVALID_OR_TRUNCATED_JSON")
 VALIDATION_WORKERS = 2
 
-# The state columns are the columns of the results table.
-COLUMNS = [
-    "model_id",
-    "accession",
-    "model_version",
-    "model_length",
-    "sample_group",
-    "concurrency_block",
-    "direct_url",
-    "fallback_url",
-    "resolution_mode",
-    "state",
-    "direct_attempts",
-    "api_attempts",
-    "fallback_attempts",
-    "direct_http_status",
-    "fallback_http_status",
-    "raw_bytes",
-    "gzip_bytes",
-    "compression_ratio",
-    "raw_sha256",
-    "gzip_sha256",
-    "pae_n_res",
-    "pae_n_values",
-    "max_pae",
-    "direct_elapsed_seconds",
-    "api_elapsed_seconds",
-    "download_elapsed_seconds",
-    "validation_elapsed_seconds",
-    "compression_elapsed_seconds",
-    "fsync_write_seconds",
-    "total_elapsed_seconds",
-    "local_path",
-    "error_type",
-    "error_message",
-    "started_at",
-    "completed_at",
-]
+# The state columns, with their SQLite declaration, are the columns of the results table.
+COLUMN_TYPES = {
+    "model_id": "TEXT PRIMARY KEY",
+    "accession": "TEXT NOT NULL",
+    "model_version": "TEXT NOT NULL",
+    "model_length": "INTEGER",
+    "sample_group": "TEXT",
+    "concurrency_block": "TEXT",
+    "direct_url": "TEXT",
+    "fallback_url": "TEXT",
+    "resolution_mode": "TEXT",
+    "state": "TEXT NOT NULL DEFAULT 'PENDING'",
+    "direct_attempts": "INTEGER DEFAULT 0",
+    "api_attempts": "INTEGER DEFAULT 0",
+    "fallback_attempts": "INTEGER DEFAULT 0",
+    "direct_http_status": "INTEGER",
+    "fallback_http_status": "INTEGER",
+    "raw_bytes": "INTEGER",
+    "gzip_bytes": "INTEGER",
+    "compression_ratio": "REAL",
+    "raw_sha256": "TEXT",
+    "gzip_sha256": "TEXT",
+    "pae_n_res": "INTEGER",
+    "pae_n_values": "INTEGER",
+    "max_pae": "REAL",
+    "direct_elapsed_seconds": "REAL",
+    "api_elapsed_seconds": "REAL",
+    "download_elapsed_seconds": "REAL",
+    "validation_elapsed_seconds": "REAL",
+    "compression_elapsed_seconds": "REAL",
+    "fsync_write_seconds": "REAL",
+    "total_elapsed_seconds": "REAL",
+    "local_path": "TEXT",
+    "error_type": "TEXT",
+    "error_message": "TEXT",
+    "started_at": "TEXT",
+    "completed_at": "TEXT",
+}
+COLUMNS = list(COLUMN_TYPES)
 
 
 class DownloadState(_State):
     TABLE = "downloads"
     COLUMNS = COLUMNS
     SCHEMA = (
-        """CREATE TABLE IF NOT EXISTS downloads (
-          model_id TEXT PRIMARY KEY, accession TEXT NOT NULL, model_version TEXT NOT NULL,
-          model_length INTEGER, sample_group TEXT, concurrency_block TEXT, direct_url TEXT,
-          fallback_url TEXT, resolution_mode TEXT, state TEXT NOT NULL DEFAULT 'PENDING',
-          direct_attempts INTEGER DEFAULT 0, api_attempts INTEGER DEFAULT 0,
-          fallback_attempts INTEGER DEFAULT 0, direct_http_status INTEGER,
-          fallback_http_status INTEGER, raw_bytes INTEGER, gzip_bytes INTEGER,
-          compression_ratio REAL, raw_sha256 TEXT, gzip_sha256 TEXT, pae_n_res INTEGER,
-          pae_n_values INTEGER, max_pae REAL, direct_elapsed_seconds REAL,
-          api_elapsed_seconds REAL, download_elapsed_seconds REAL,
-          validation_elapsed_seconds REAL, compression_elapsed_seconds REAL,
-          fsync_write_seconds REAL, total_elapsed_seconds REAL, local_path TEXT,
-          error_type TEXT, error_message TEXT, started_at TEXT, completed_at TEXT)""",
+        "CREATE TABLE IF NOT EXISTS downloads ("
+        + ", ".join(f"{name} {kind}" for name, kind in COLUMN_TYPES.items())
+        + ")",
         "CREATE TABLE IF NOT EXISTS state_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     )
 
@@ -476,21 +460,7 @@ async def _download_all(
             state=VALIDATED,
             local_path=str(final),
             **fields,
-            **{
-                key: stored[key]
-                for key in (
-                    "raw_bytes",
-                    "gzip_bytes",
-                    "compression_ratio",
-                    "raw_sha256",
-                    "gzip_sha256",
-                    "pae_n_res",
-                    "pae_n_values",
-                    "max_pae",
-                    "validation_elapsed_seconds",
-                    "compression_elapsed_seconds",
-                )
-            },
+            **stored,
             download_elapsed_seconds=fields["direct_elapsed_seconds"] + fallback_seconds,
             total_elapsed_seconds=time.monotonic() - started,
             completed_at=utc_now(),
@@ -568,16 +538,9 @@ def gate(manifest: pd.DataFrame, rows: pd.DataFrame) -> dict[str, Any]:
     }
 
 
-def run(
-    config: str | Path, *, resume: bool = False, retry_failed: bool = False, approved: bool = False
-) -> dict[str, Any]:
+def run(config: str | Path, *, resume: bool = False, retry_failed: bool = False) -> dict[str, Any]:
     """Download every manifest model's PAE (resuming from the state); returns the summary."""
     cfg, root, config = load_step(config, "step4_download")
-    if not approved:
-        raise PreflightBlocked(
-            f"the PAE download needs approval: {APPROVAL['download']}=YES "
-            "(afdb batch pae --yes sets it for its own run)"
-        )
     concurrency = nested(cfg, "fixed_concurrency")
     if isinstance(concurrency, bool) or not isinstance(concurrency, int) or not 1 <= concurrency <= 8:
         raise ConfigurationError("fixed_concurrency must be an integer in 1..8")
@@ -606,7 +569,7 @@ def run(
             "pipeline_version": PIPELINE_VERSION,
             "manifest_sha256": sha256_file(paths["input_manifest"]),
             "config_sha256": sha256_file(config),
-            "source_code_sha256": source_code_fingerprint(),
+            "source_code_sha256": source_fingerprint(SOURCE_FILES),
             "universe_sha256": universe["sha256"],
         }
         with DownloadState(paths["state_path"]) as state:

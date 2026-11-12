@@ -178,8 +178,8 @@ def _valid_identity(model_id: object, accession: object, version: object) -> boo
 
 def evaluate_eligibility(
     frame: pd.DataFrame, *, allowed_parse_statuses: tuple[str, ...], max_model_length: int
-) -> tuple[pd.DataFrame, dict[str, int], dict[str, int]]:
-    """(eligibility table sorted by model_id, first-reason waterfall, count of models per reason)."""
+) -> pd.DataFrame:
+    """The eligibility table, sorted by model_id."""
     missing = sorted(set(INPUT_COLUMNS) - set(frame.columns))
     if missing:
         raise IntegrityError(f"the step-3 metadata lacks the columns {missing}")
@@ -257,15 +257,7 @@ def evaluate_eligibility(
     work["model_version"] = work.model_version.astype("string")
     work["accession"] = work.accession.astype("string")
     work = work.sort_values("model_id", kind="mergesort").reset_index(drop=True)
-    waterfall = {reason: int(work.pre_pae_primary_reason.eq(reason).sum()) for reason in REASON_ORDER}
-    waterfall["ELIGIBLE"] = int(work.pre_pae_eligible.sum())
-    reason_counts = {
-        reason: int(
-            work.pre_pae_reason_codes.str.split("|").map(lambda codes, reason=reason: reason in codes).sum()
-        )
-        for reason in REASON_ORDER
-    }
-    return work[list(ELIGIBILITY_SCHEMA.names)], waterfall, reason_counts
+    return work[list(ELIGIBILITY_SCHEMA.names)]
 
 
 def build_manifest(eligibility: pd.DataFrame, root: Path, storage_root: Path) -> pd.DataFrame:
@@ -332,9 +324,7 @@ def run(config: str | Path, *, overwrite: bool = False) -> dict[str, Any]:
         if missing:
             raise IntegrityError(f"{source} lacks the columns {missing}")
         frame = pq.read_table(source, columns=list(INPUT_COLUMNS)).to_pandas()
-        eligibility, waterfall, reason_counts = evaluate_eligibility(
-            frame, allowed_parse_statuses=statuses, max_model_length=maximum
-        )
+        eligibility = evaluate_eligibility(frame, allowed_parse_statuses=statuses, max_model_length=maximum)
         eligible = eligibility.pre_pae_eligible
         contract = {
             "policy": policy,
@@ -350,8 +340,6 @@ def run(config: str | Path, *, overwrite: bool = False) -> dict[str, Any]:
         report: dict[str, Any] = {
             "status": "PASS",
             "step4_eligibility": contract,
-            "waterfall": waterfall,
-            "reason_counts": reason_counts,
             "allowed_parse_statuses": list(statuses),
             "expected_length_source": "coordinate_sequence_length",
             "step3_universe": universe,

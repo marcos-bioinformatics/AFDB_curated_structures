@@ -195,7 +195,7 @@ def test_batch_pae_stops_at_a_failed_step_and_resumes_it(
     assert cli.main(["batch", "pae", "--batch-root", str(root), "--yes"]) == 5
     assert calls == [
         ("prepare", "step4_prepare_pae.yaml", {}),
-        ("download", "step4_download.yaml", {"resume": True, "approved": True}),
+        ("download", "step4_download.yaml", {"resume": True}),
     ]
     assert "download  FAIL  RuntimeFailure: PAE download gate FAIL" in capsys.readouterr().out
     assert not (root / pae_batch.PAE_MANIFEST).exists()
@@ -231,5 +231,5 @@ def test_batch_pae_stops_at_a_failed_step_and_resumes_it(
         (root / relative).write_bytes(b"output")
     assert cli.main(["batch", "pae", "--batch-root", str(root), "--yes"]) == 0
     assert [call[0] for call in calls] == ["prepare", "download", "prepare", "download", "parse"]
-    assert calls[-1][2] == {"resume": True, "approved": True}
+    assert calls[-1][2] == {"resume": True}
     assert "configs   PASS  0 written, 3 unchanged" in capsys.readouterr().out
