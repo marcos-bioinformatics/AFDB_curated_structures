@@ -241,3 +241,61 @@ def test_transient_download_failures_keep_the_batch_from_completing(
     manifest = _manifest(root)
     assert (manifest["status"], manifest["excluded_count"]) == ("COMPLETE", 0)
     assert manifest["permanent_failures"]["total"] == 0
+
+
+def test_reexport_applies_another_plddt_threshold_without_downloading_or_parsing(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    log: list[str] = []
+    root = _batch(tmp_path, monkeypatch, set(), log)
+    argv = ["batch", "run", "--batch-root", str(root)]
+    final = root / "final"
+    config = root / "config/cif_only_export.yaml"
+
+    # --reexport works on a COMPLETE batch only, and it is not a retry.
+    assert cli.main([*argv, "--reexport", "--retry-failed"]) == 2
+    assert cli.main([*argv, "--reexport"]) == 3
+    assert "works on a COMPLETE batch and this one is PREPARED" in capsys.readouterr().err
+    assert cli.main(argv) == 0
+    capsys.readouterr()
+    first = _manifest(root)
+    assert (first["status"], first["training_model_count"], first["excluded_count"]) == ("COMPLETE", 3, 0)
+    files = {path: path.read_bytes() for path in sorted(final.rglob("*")) if path.is_file()}
+    means = (
+        pd.read_parquet(final / "afdb_cif_only_model_metadata_full.parquet")
+        .set_index("model_id")
+        .cif_plddt_mean.sort_values()
+    )
+    sent = len(log)
+    parse_state = (root / "state/step3c/parse_state.sqlite").read_bytes()
+
+    # A threshold between the two lowest mean pLDDT values: one model leaves the training set.
+    threshold = float((means.iloc[0] + means.iloc[1]) / 2)
+    _edit(config, lambda d: d.update(min_model_plddt=threshold))
+    assert cli.main([*argv, "--reexport"]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("batch b000: COMPLETE\n")
+    assert [line.split()[0] for line in out.splitlines()[1:]] == ["reexport", "export", "compact", "complete"]
+    # Nothing was requested and nothing was parsed again.
+    assert len(log) == sent
+    assert (root / "state/step3c/parse_state.sqlite").read_bytes() == parse_state
+    manifest = _manifest(root)
+    assert (manifest["status"], manifest["training_model_count"], manifest["excluded_count"]) == (
+        "COMPLETE",
+        2,
+        1,
+    )
+    assert manifest["min_model_plddt"] == threshold
+    exclusions = pq.read_table(final / "cif_only_exclusions.parquet")
+    assert exclusions.column("model_id").to_pylist() == [means.index[0]]
+    assert exclusions.column("exclusion_stage").to_pylist() == ["training_policy"]
+    assert exclusions.column("exclusion_reason").to_pylist() == ["LOW_MODEL_PLDDT"]
+    training = json.loads((final / "training_backbone_manifest.json").read_text())
+    assert sum(shard["row_count"] for shard in training["shards"]) == 2
+
+    # Back to the first threshold: the first files again, byte for byte, and the same manifest.
+    _edit(config, lambda d: d.update(min_model_plddt=first["min_model_plddt"]))
+    assert cli.main([*argv, "--reexport"]) == 0
+    assert {path: path.read_bytes() for path in sorted(final.rglob("*")) if path.is_file()} == files
+    assert _manifest(root) == first
+    assert len(log) == sent

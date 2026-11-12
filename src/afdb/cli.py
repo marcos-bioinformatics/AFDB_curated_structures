@@ -183,6 +183,13 @@ def build_parser() -> argparse.ArgumentParser:
         "records them as accepted; also accepts those of a COMPLETE batch whose transient failures "
         "were not accepted (completed by an earlier version)",
     )
+    batch_run.add_argument(
+        "--reexport",
+        action="store_true",
+        help="export, compact and complete a COMPLETE batch again from its parsed models, without "
+        "downloading or parsing anything: it applies an edited config/cif_only_export.yaml "
+        "(min_model_plddt); the batch is RETRYING until it is COMPLETE again",
+    )
     batch_run.epilog = (
         "The stages run in order and each resumes from its state: after an interruption (Ctrl+C, "
         "exit 130) or a failure, the same command continues where the batch stopped. Each stage "
@@ -195,7 +202,8 @@ def build_parser() -> argparse.ArgumentParser:
         "with code 3; run it again later with --retry-failed, or accept them with "
         "--accept-transient-failures. batch_manifest.json counts the failures by class and reason "
         "(permanent_failures). A COMPLETE batch is not run again. --retry-failed works on a COMPLETE or "
-        "partial batch; it is refused once the PAE step 4 has run on the batch."
+        "partial batch, --reexport on a COMPLETE one; both are refused once the PAE step 4 has run on "
+        "the batch, and they cannot be combined."
     )
     complete = _command(b, "complete", "Validate a batch and mark it COMPLETE", _batch_complete, batch_root)
     complete.add_argument(
@@ -435,6 +443,7 @@ def _batch_run(args: argparse.Namespace) -> int:
         args.batch_root,
         retry_failed=args.retry_failed,
         accept_transient_failures=args.accept_transient_failures,
+        reexport=args.reexport,
     )
 
 

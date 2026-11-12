@@ -861,6 +861,8 @@ BATCH_STAGES = (
     ("compact", _compact),
     ("complete", _complete),
 )
+# The stages of afdb batch run --reexport: no download and no parse.
+REEXPORT_STAGES = ("export", "compact", "complete")
 
 
 def _failure_hint(manifest_path: Path) -> list[str]:
@@ -883,7 +885,11 @@ def _failure_hint(manifest_path: Path) -> list[str]:
 
 
 def run_batch(
-    batch_root: Path, *, retry_failed: bool = False, accept_transient_failures: bool = False
+    batch_root: Path,
+    *,
+    retry_failed: bool = False,
+    accept_transient_failures: bool = False,
+    reexport: bool = False,
 ) -> int:
     """Download, parse, export, compact and complete a batch; a COMPLETE batch is left as it is.
     stdout gets the summary, one line per stage; the stages' own output goes to stderr, and so
@@ -894,6 +900,11 @@ def run_batch(
     and parse failures again, in a COMPLETE batch too: it is RETRYING until the complete stage
     marks it COMPLETE again with the new counts. A RETRYING batch goes on with its retry.
 
+    reexport (afdb batch run --reexport) exports, compacts and completes a COMPLETE batch again
+    from its parsed models, without downloading or parsing anything: it applies an edited
+    config/cif_only_export.yaml (min_model_plddt). The batch is RETRYING meanwhile, and the
+    transient download failures it had accepted stay accepted.
+
     Transient download failures (afdb.download.failure_class) stop the batch at the complete
     stage, exit 3, unless accept_transient_failures; on a COMPLETE batch that holds unaccepted
     ones (completed by an earlier version), accept_transient_failures runs the complete stage
@@ -902,8 +913,21 @@ def run_batch(
     batch_root = batch_root.expanduser().resolve()
     manifest_path = batch_root / "batch_manifest.json"
     manifest = _read_batch_manifest(manifest_path)
+    if reexport and retry_failed:
+        raise ConfigurationError("--reexport and --retry-failed are different operations: choose one")
     retry = retry_failed or manifest["status"] == RETRYING
-    if retry:
+    if reexport:
+        if manifest["status"] not in ("COMPLETE", RETRYING):
+            raise PreflightBlocked(
+                f"--reexport works on a COMPLETE batch and this one is {manifest['status']}: "
+                "run afdb batch run first"
+            )
+        accepted = (manifest.get("permanent_failures") or {}).get("transient_accepted")
+        accept_transient_failures = accept_transient_failures or bool(accepted)
+        # Like a retry from the export on: the shards of other active models are replaced.
+        retry = True
+        stages = (("reexport", _reopen), *(stage for stage in BATCH_STAGES if stage[0] in REEXPORT_STAGES))
+    elif retry:
         stages = (("retry", _reopen), *BATCH_STAGES)
     elif manifest["status"] == "COMPLETE":
         accept = accept_transient_failures and unaccepted_transient_failures(manifest)

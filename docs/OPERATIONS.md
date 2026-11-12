@@ -397,6 +397,16 @@ DSSP 4.0.4, about 0.2 s per model) runs unchanged.
   them as exclusions. Once `afdb batch pae`
   has run on a batch, the retry is refused (exit 3): the PAE step was built on the outputs it
   would change.
+- **Re-export a batch**: `afdb batch run --batch-root WORK/b000 --reexport` exports, compacts and
+  completes a COMPLETE batch again from its parsed models, without downloading or parsing
+  anything, so it needs no network. Use it after editing `config/cif_only_export.yaml`, for
+  example to lower `min_model_plddt` (a higher threshold needs no re-export: filter the metadata
+  by `cif_plddt_mean`). The batch is `RETRYING` until it completes again; if it stops part-way,
+  run the same command again (without the flag, `afdb batch run` would go on with it as a retry
+  and attempt the failed downloads). The transient download failures the batch had accepted stay
+  accepted. Every batch of a dataset must be exported with the same `min_model_plddt`
+  (`afdb batch finalize` refuses a mix), and like a retry the re-export is refused once
+  `afdb batch pae` has run on the batch. It cannot be combined with `--retry-failed`.
 - **Compact** reuses existing training shards built for the same active universe; shards built
   with another shard size or order are refused until `final/training_backbone_shards/` and
   `final/training_backbone_manifest.json` are removed. During a retry, shards built for other
