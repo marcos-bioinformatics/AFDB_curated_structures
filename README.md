@@ -46,6 +46,14 @@ The principle is to filter little and describe a lot: what depends on the model
 being trained (low-confidence tails, secondary structure, compactness, how many
 members to take per cluster) stays as metadata.
 
+The thresholds are plain quality and size cuts, not tuned values. A
+representative pLDDT above 90 (AlphaFold's "very high" band) and a member mean
+above 85 keep the clusters of high-quality models, and the per-model mean of at
+least 70 drops the poor members that a cluster mean can hide. The 40–1,200
+residue range leaves out the very large proteins, which are few (1,989 models
+above 1,200 residues, 0.03 % of the candidates), and the chains under 40
+residues (10,925, 0.15 %). All of them are options or configuration values.
+
 ## Where it stands
 
 | Stage | Result |
