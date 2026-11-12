@@ -226,7 +226,7 @@ def test_dssp_string_is_aligned_to_the_residue_arrays(model_id: str, mkdssp: dic
     ss8 = backbone["dssp_ss8"]
     assert scalar["parse_status"] == "PARSED_OK" and scalar["dssp_status"] == "OK"
     assert len(ss8) == len(backbone["label_seq_ids"]) == len(backbone["ca_coords"]) == REAL[model_id]
-    assert set(ss8) <= set(dssp.SS8_CODES)
+    assert set(ss8) <= set("HGIEBTS-")
     expected = _dssp_by_residue_number(path, mkdssp["executable"])
     for code, number in zip(ss8, backbone["auth_seq_ids"], strict=True):
         assert code == {" ": "-", "P": "-"}.get(expected[int(number)], expected[int(number)])

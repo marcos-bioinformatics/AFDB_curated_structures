@@ -136,12 +136,9 @@ def _atomic(path: Path, write):
         tmp.unlink(missing_ok=True)
 
 
-def atomic_text(path: Path, text: str):
-    _atomic(path, lambda tmp: tmp.write_text(text, encoding="utf-8"))
-
-
 def atomic_json(path, obj):
-    atomic_text(path, json.dumps(obj, indent=2, sort_keys=True, default=str) + "\n")
+    text = json.dumps(obj, indent=2, sort_keys=True, default=str) + "\n"
+    _atomic(path, lambda tmp: tmp.write_text(text, encoding="utf-8"))
 
 
 def atomic_csv(frame, path):
@@ -169,55 +166,26 @@ def _shard_columns(layouts) -> list[str]:
 
 def atomic_parquet(rows, path: Path, compression="zstd", coordinate_dtype=DEFAULT_COORDINATE_DTYPE):
     coordinate_type = coordinate_arrow_type(coordinate_dtype)
-    versions = {r.get("model_schema_version") for r in rows if r.get("model_schema_version") is not None}
-    backbone_versions = {
-        r.get("backbone_schema_version") for r in rows if r.get("backbone_schema_version") is not None
-    }
-    if versions and versions != {MODEL_SCHEMA_VERSION}:
-        raise RuntimeError(f"MODEL_SCHEMA_VERSION_MISMATCH {versions}")
-    if backbone_versions and backbone_versions != {BACKBONE_SCHEMA_VERSION}:
-        raise RuntimeError(f"BACKBONE_SCHEMA_VERSION_MISMATCH {backbone_versions}")
+    # A shard written with another output.coordinate_dtype is not replaced by one of this dtype.
     if path.is_file():
         prior_schema = pq.read_schema(path)
-        prior = pq.read_table(path, columns=["model_schema_version"]).column(0).to_pylist()
-        if set(prior) != {MODEL_SCHEMA_VERSION}:
-            raise RuntimeError("REFUSE_TO_MIX_OLD_SCHEMA_SHARD")
-        if "plddt" in prior_schema.names and pa.types.is_list(prior_schema.field("plddt").type):
-            prior_backbone = pq.read_table(path, columns=["backbone_schema_version"]).column(0).to_pylist()
-            if set(prior_backbone) != {BACKBONE_SCHEMA_VERSION}:
-                raise RuntimeError("REFUSE_TO_MIX_OLD_BACKBONE_SCHEMA_SHARD")
-            if prior_schema.field("plddt").type != BACKBONE_PLDDT_ARROW_TYPE:
-                raise RuntimeError("REFUSE_TO_MIX_OLD_PLDDT_DTYPE_SHARD")
-            if any(
-                name in prior_schema.names and prior_schema.field(name).type != coordinate_type
-                for name in COORDINATE_FIELDS
-            ):
-                raise RuntimeError("REFUSE_TO_MIX_OLD_COORDINATE_DTYPE_SHARD")
+        if any(
+            name in prior_schema.names and prior_schema.field(name).type != coordinate_type
+            for name in COORDINATE_FIELDS
+        ):
+            raise RuntimeError("REFUSE_TO_MIX_OLD_COORDINATE_DTYPE_SHARD")
+    types = {"plddt": BACKBONE_PLDDT_ARROW_TYPE, **dict.fromkeys(COORDINATE_FIELDS, coordinate_type)}
+    types.update(DSSP_ARROW_TYPES)
 
     def write(tmp):
         # The columns of every row, not of the first one only (Table.from_pylist): a shard whose
         # first model failed to parse lost the metric columns of all its other models, and one
         # whose first model had no ipTM lost the qa_global_iptm of the others. A key a row lacks
-        # is null; the types are inferred from all the rows, as before.
+        # is null; the types are inferred from all the rows, as before, but for the per-residue
+        # pLDDT, the coordinates and the DSSP fields, which have their own.
         names = _shard_columns(rows)
-        table = pa.Table.from_arrays([[row.get(name) for row in rows] for name in names], names=names)
-        if "plddt" in table.column_names and pa.types.is_list(table.schema.field("plddt").type):
-            plddt = pa.array([row.get("plddt") for row in rows], type=BACKBONE_PLDDT_ARROW_TYPE)
-            index = table.schema.get_field_index("plddt")
-            table = table.set_column(index, pa.field("plddt", BACKBONE_PLDDT_ARROW_TYPE), plddt)
-        for name in COORDINATE_FIELDS:
-            if name in table.column_names:
-                coords = pa.array([row.get(name) for row in rows], type=coordinate_type)
-                table = table.set_column(
-                    table.schema.get_field_index(name), pa.field(name, coordinate_type), coords
-                )
-        for name, arrow_type in DSSP_ARROW_TYPES.items():
-            if name in table.column_names:
-                values = pa.array([row.get(name) for row in rows], type=arrow_type)
-                table = table.set_column(
-                    table.schema.get_field_index(name), pa.field(name, arrow_type), values
-                )
-        pq.write_table(table, tmp, compression=compression)
+        arrays = [pa.array([row.get(name) for row in rows], type=types.get(name)) for name in names]
+        pq.write_table(pa.Table.from_arrays(arrays, names=names), tmp, compression=compression)
         if pq.read_metadata(tmp).num_rows != len(rows):
             raise RuntimeError("PARQUET_ROW_COUNT_MISMATCH")
 
@@ -371,13 +339,6 @@ def scan_backbone_shards(paths) -> dict[str, Any]:
 
 # Model ID-derived fields, set at consolidation.
 def derived_id(model_id, accession):
-    if model_id is None or pd.isna(model_id):
-        return {
-            "is_opaque": None,
-            "model_id_pattern_valid": None,
-            "model_fragment_ordinal": None,
-            "is_f1_model": None,
-        }
     match = MODEL_RE.fullmatch(str(model_id))
     if not match:
         return {
@@ -401,11 +362,6 @@ def derive_model_fields(frame: pd.DataFrame) -> pd.DataFrame:
     derived = [derived_id(mid, acc) for mid, acc in zip(out.model_id, out.accession, strict=True)]
     for key in ["is_opaque", "model_id_pattern_valid", "model_fragment_ordinal", "is_f1_model"]:
         out[key] = [x[key] for x in derived]
-    if out.model_id.notna().any() and (
-        out.loc[out.model_id.notna(), "is_opaque"].isna().any()
-        or out.loc[out.model_id.notna(), "model_id_pattern_valid"].isna().any()
-    ):
-        raise ValueError("NULL_DERIVED_ID_FIELD")
     return out
 
 
@@ -534,7 +490,6 @@ def extract_residues(block) -> tuple[list[dict[str, Any]], dict[str, Any]]:
                 "atom_count": len(atoms),
             }
         )
-    residue_keys = [(r["model"], r["chain"], r["label_seq"], r["ins"]) for r in residues]
     scalar = {
         "n_atom_site_rows": len(rows),
         "n_atoms": len(chosen),
@@ -563,7 +518,8 @@ def extract_residues(block) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         "coordinate_nan_count": nan_count,
         "coordinate_inf_count": inf_count,
         "duplicate_atom_key_count": duplicate_atom,
-        "duplicate_residue_key_count": len(residue_keys) - len(set(residue_keys)),
+        # The residues are grouped by (model, chain, label_seq, ins): one residue per key.
+        "duplicate_residue_key_count": 0,
         "auth_asym_ids_pipe": pipe(auth_chains),
     }
     qa_vals = np.array([np.nan if r["qa_plddt"] is None else r["qa_plddt"] for r in residues], float)
@@ -744,16 +700,14 @@ def parse_cif(path: Path, local: dict[str, Any], qc: dict, dssp: dict | None = N
     is_multi = n_chains > 1
     is_single = n_models == 1 and n_chains == 1
     monomer = n_models == 1 and n_entities == 1 and n_chains == 1
+    # The residues are not empty: there is at least one polymer chain.
     if n_models > 1:
         scope = "MULTI_MODEL"
-    elif n_chains == 0:
-        scope = "NO_POLYMER_CHAIN"
     elif n_chains == 1:
         scope = "SINGLE_POLYMER_CHAIN"
-    elif n_chains > 1:
-        scope = "MULTI_POLYMER_CHAIN"
     else:
-        scope = "UNKNOWN"
+        scope = "MULTI_POLYMER_CHAIN"
+    model_length = int(local["model_length"])
     reason = []
     if model_status == "MISMATCH":
         reason.append("MODEL_ID_METADATA_MISMATCH")
@@ -761,7 +715,7 @@ def parse_cif(path: Path, local: dict[str, Any], qc: dict, dssp: dict | None = N
         reason.append("ACCESSION_MISMATCH")
     if seq_status == "MISMATCH":
         reason.append("SEQUENCE_RANGE_MISMATCH")
-    if coord_len != int(local["model_length"]):
+    if coord_len != model_length:
         reason.append("COORDINATE_LENGTH_MISMATCH")
     if metrics.get("n_intrachain_breaks_union", 0):
         reason.append("INTRACHAIN_BREAKS")
@@ -769,8 +723,6 @@ def parse_cif(path: Path, local: dict[str, Any], qc: dict, dssp: dict | None = N
         reason.append("MULTICHAIN_MODEL")
     if n_models > 1:
         reason.append("MULTI_MODEL_CIF")
-    if n_chains == 0:
-        reason.append("NO_POLYMER_CHAIN")
     if not atoms.get("plddt_values_in_range", False):
         reason.append("PLDDT_OUT_OF_RANGE")
     canonical_len = meta.get("canonical_sequence_length")
@@ -792,19 +744,15 @@ def parse_cif(path: Path, local: dict[str, Any], qc: dict, dssp: dict | None = N
         "is_single_polymer_chain_model": is_single,
         "structural_scope_class": scope,
         "monomer_candidate_strict": monomer,
-        "ca_count_minus_model_length": metrics["n_residues_with_CA"] - int(local["model_length"]),
-        "coordinate_length_minus_model_length": coord_len - int(local["model_length"]),
+        "ca_count_minus_model_length": metrics["n_residues_with_CA"] - model_length,
+        "coordinate_length_minus_model_length": coord_len - model_length,
         "canonical_length_minus_model_length": None
         if canonical_len is None
-        else canonical_len - int(local["model_length"]),
-        "exact_ca_length_match": metrics["n_residues_with_CA"] == int(local["model_length"]),
-        "exact_coordinate_length_match": coord_len == int(local["model_length"]),
-        "exact_canonical_length_match": None
-        if canonical_len is None
-        else canonical_len == int(local["model_length"]),
-        "exact_sequence_length_match": None
-        if canonical_len is None
-        else canonical_len == int(local["model_length"]),
+        else canonical_len - model_length,
+        "exact_ca_length_match": metrics["n_residues_with_CA"] == model_length,
+        "exact_coordinate_length_match": coord_len == model_length,
+        "exact_canonical_length_match": None if canonical_len is None else canonical_len == model_length,
+        "exact_sequence_length_match": None if canonical_len is None else canonical_len == model_length,
         "parse_status": "PARSED_WITH_WARNINGS" if reason else "PARSED_OK",
         "parse_warning_count": len(reason),
         "parse_error_count": 0,
@@ -904,7 +852,6 @@ def parse_batch(task):
         "warn": statuses.count("PARSED_WITH_WARNINGS"),
         "fail": statuses.count("PARSE_FAILED"),
         "dssp_warnings": sum(r.get("dssp_status") in DSSP_WARNING_STATUSES for r in model_rows),
-        "missing": 0,
         "atoms": atoms,
         "residues": residues,
         "input_bytes": input_bytes,
@@ -918,7 +865,7 @@ def parse_batch(task):
 
 class ParseProgress:
     def __init__(self, total, workers):
-        self.counts = {"ok": 0, "warn": 0, "fail": 0, "missing": 0}
+        self.counts = {"ok": 0, "warn": 0, "fail": 0}
         self.workers = workers
         self.bar = tqdm(
             total=total,

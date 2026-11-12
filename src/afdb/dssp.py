@@ -9,7 +9,7 @@ state; it is written '-' to keep the classic 8 states. The model fractions, over
 are helix H+G+I, strand E+B and coil (the rest).
 
 DSSP is metadata, not a filter: a model on which DSSP fails keeps its parse status, with null
-dssp_ss8 and fractions and a dssp_status other than OK (see STATUSES).
+dssp_ss8 and fractions and a dssp_status other than OK (see WARNING_STATUSES).
 
 libcifpp, the library behind mkdssp, reads the compound of every residue type from
 components.cif in its data directory. The conda-forge builds ship the whole Chemical Component
@@ -43,18 +43,13 @@ CONFIG_KEYS = ("enabled", "executable", "timeout_seconds", "small_compound_dicti
 DATA_DIR_VARIABLE = "LIBCIFPP_DATA_DIR"
 COMPOUND_DICTIONARY = "components.cif"
 COMPOUND_SUBSET = "ccd-subset.cif"
-SS8_CODES = "HGIEBTS-"
 HELIX, STRAND = frozenset("HGI"), frozenset("EB")
 # Column 17 of the classic DSSP format -> 8-state code.
 CLASSIC_TO_SS8 = {**{code: code for code in "HGIEBTS"}, " ": "-", "P": "-"}
-STATUSES = {
-    "OK": "every parsed residue has its DSSP state",
-    "DISABLED": "dssp.enabled is false",
-    "TIMEOUT": "mkdssp ran longer than dssp.timeout_seconds",
-    "FAILED": "mkdssp did not start or exited with an error",
-    "UNALIGNED": "the DSSP residues are not exactly the parsed residues",
-}
-# Statuses counted as DSSP warnings in the parse summary; none of them excludes a model.
+# dssp_status: OK (every parsed residue has its DSSP state), DISABLED (dssp.enabled is false),
+# TIMEOUT (mkdssp ran longer than dssp.timeout_seconds), FAILED (mkdssp did not start or exited
+# with an error) or UNALIGNED (the DSSP residues are not exactly the parsed residues). The last
+# three are counted as DSSP warnings in the parse summary; none of them excludes a model.
 WARNING_STATUSES = frozenset({"TIMEOUT", "FAILED", "UNALIGNED"})
 MODEL_FIELDS = (
     "dssp_fraction_helix",
