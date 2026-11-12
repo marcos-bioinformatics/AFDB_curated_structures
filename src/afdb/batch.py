@@ -61,7 +61,7 @@ _BATCH_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 # Status of a COMPLETE batch reopened by `afdb batch run --retry-failed` until it completes again.
 RETRYING = "RETRYING"
 # Outputs of the optional PAE step 4, built on the core outputs that a retry would change.
-STEP4_PATHS = ("pae_manifest.json", "state/step4b", "state/step4c")
+STEP4_PATHS = ("pae_manifest.json", "state/step4b")
 
 
 def _write_yaml(path: Path, document: Any) -> None:

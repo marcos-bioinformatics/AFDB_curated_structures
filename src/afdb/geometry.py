@@ -389,7 +389,7 @@ def backbone_metrics(
 # CA compactness and contacts.
 # Contact classes by sequence separation s=|i-j| of label_seq ids: (name, s_min, s_max exclusive).
 # The ranges are those of CASP: short 6 <= s <= 11, medium 12 <= s <= 23, long s >= 24 (the
-# long range of the PAE metrics too, afdb.pae.parse.LONG_RANGE). Unlike CASP, which uses CB
+# long range of the PAE metrics too, afdb.pae.metrics.LONG_RANGE). Unlike CASP, which uses CB
 # atoms (CA for glycine), a contact here is two CA atoms within the cutoff (8 A).
 # "total" takes its s_min from the ca_contact_min_sequence_separation setting (3): it also counts
 # the local contacts 3 <= s <= 5 (helical turns), so total = local + short + medium + long.
