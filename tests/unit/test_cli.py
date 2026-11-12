@@ -52,10 +52,6 @@ def test_environment_pins_the_lower_bounds_of_pyproject() -> None:
         ["--help"],
         ["select", "--help"],
         ["members", "--help"],
-        ["step4", "--help"],
-        ["step4", "prepare-pae", "--help"],
-        ["step4", "download-pae", "--help"],
-        ["step4", "parse-pae", "--help"],
         ["universe", "--help"],
         ["batch", "--help"],
         ["batch", "prepare", "--help"],
@@ -81,7 +77,8 @@ def test_help_tree(args: list[str]) -> None:
         ["step3", "parse-cif", "--config", "x"],
         ["export", "--selection", "x"],
         ["compact", "--active-metadata", "a"],
-        ["step4", "download-pae", "--config", "x", "--overwrite"],
+        # afdb batch pae is the only PAE command.
+        ["step4", "prepare-pae", "--config", "x"],
         ["select", "--source-dir", "x", "--output-dir", "y"],
         ["batch"],
         ["batch", "run"],
@@ -97,23 +94,6 @@ def test_argument_errors_are_two(args: list[str]) -> None:
     with pytest.raises(SystemExit) as caught:
         cli.build_parser().parse_args(args)
     assert caught.value.code == 2
-
-
-def test_dry_run_is_read_only(tmp_path: Path) -> None:
-    # Hermetic: a marked workspace under tmp_path, not the repository tree.
-    (tmp_path / ".afdb-workspace.json").write_text(json.dumps({"schema_version": "afdb.workspace.v1"}))
-    (tmp_path / "data").mkdir()
-    (tmp_path / "data/step3c_model_metadata.parquet").write_bytes(b"")
-    config = tmp_path / "config/step4_prepare_pae.yaml"
-    config.parent.mkdir()
-    config.write_text(
-        "project_root: ..\ninput_step3c: data/step3c_model_metadata.parquet\n"
-        "output_eligibility: data/eligibility.parquet\n"
-        "output_manifest: data/manifest.parquet\nreport_json: reports/step4.json\n"
-    )
-    before = {p: (p.stat().st_size, p.stat().st_mtime_ns) for p in tmp_path.rglob("*")}
-    assert cli.main(["step4", "prepare-pae", "--config", str(config), "--dry-run"]) == 0
-    assert {p: (p.stat().st_size, p.stat().st_mtime_ns) for p in tmp_path.rglob("*")} == before
 
 
 # The documented exit codes of a failure (afdb.config.exit_code); KeyError stands for an unexpected

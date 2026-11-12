@@ -28,7 +28,7 @@ from afdb.export import (
     _build_exclusions,
     _validate_backbone_schema,
 )
-from afdb.pae import outputs as pae_outputs
+from afdb.pae import metrics as pae_metrics
 from afdb.parse import BACKBONE_SCHEMA_VERSION
 from afdb.universe import MODEL_RECORD_FIELDS
 
@@ -243,52 +243,26 @@ def test_split_outputs_have_the_split_schemas(compact):
 
 
 def test_pae_sample_has_the_step4_metadata_columns():
-    # _base names the download and parse columns; the model shard columns follow, without the
-    # ones the base already has.
-    data = pd.DataFrame(
-        columns=[
-            "model_id",
-            "model_version",
-            "expected_length",
-            "local_path",
-            "gzip_bytes",
-            "gzip_sha256",
-            "raw_bytes",
-            "raw_sha256",
-            "pae_n_res",
-            "pae_n_values",
-            "max_pae",
-            "state",
-        ]
-    )
-    state = pd.DataFrame(
-        columns=["model_id", "state", "generation_id", "error_code", "error_message", "elapsed"]
-    )
-    expected = list(pae_outputs._base(data, state).columns) + [
-        name
-        for name in pae_outputs.MODEL_SCHEMA.names
-        if name not in pae_outputs._BASE_DUPLICATES + pae_outputs.RUN_COLUMNS
-    ]
+    # The scalar columns of the PAE table (the per-residue profiles are in the Parquet file only).
     metadata = pd.read_csv(PAE_METADATA)
-    assert list(metadata.columns) == expected
-    # No run-dependent values: no parse times, paths relative to the batch root.
-    assert not [name for name in metadata.columns if "elapsed" in name]
-    assert metadata.step4b_local_path.str.startswith("data/raw/afdb_pae/json_gz/").all()
+    assert list(metadata.columns) == [
+        name for name in pae_metrics.SCHEMA.names if name not in pae_metrics.PROFILES
+    ]
     assert len(metadata) == 10 and metadata.model_id.is_unique
-    assert set(metadata.pae_parse_state) == {"OUTPUT_WRITTEN"}
-    assert set(metadata.model_schema_fingerprint) == {pae_outputs.MODEL_SCHEMA_FINGERPRINT}
-    assert set(metadata.residue_schema_fingerprint) == {pae_outputs.RESIDUE_SCHEMA_FINGERPRINT}
+    assert set(metadata.pae_status) == {"OK"}
     row = metadata.set_index("model_id").loc[PAE_MATRIX.name.split("-predicted")[0]]
-    assert PAE_MATRIX.name == Path(row.step4b_local_path).name
-    # The AFDB file as downloaded, gzip-compressed by download-pae.
+    # The AFDB file as downloaded, gzip-compressed by afdb batch pae.
     with gzip.open(PAE_MATRIX, "rb") as handle:
         raw = handle.read()
-    assert hashlib.sha256(raw).hexdigest() == row.step4b_raw_sha256
+    assert hashlib.sha256(raw).hexdigest() == row.pae_json_sha256
     document = json.loads(raw)
     record = document[0] if isinstance(document, list) else document
     matrix = record["predicted_aligned_error"]
     assert len(matrix) == row.pae_n_res and all(len(line) == row.pae_n_res for line in matrix)
-    assert max(map(max, matrix)) == row.pae_max_observed
+    assert (
+        max(value for i, line in enumerate(matrix) for j, value in enumerate(line) if i != j)
+        == row.pae_offdiag_max
+    )
 
 
 def _strings(path: Path) -> list[str]:

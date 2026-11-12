@@ -18,9 +18,9 @@ pip install -e .
 with, the Python packages from conda-forge so that they load the environment's own `libstdc++`
 (see the comment at its top). `pyproject.toml` declares compatible ranges instead (the tested
 versions as lower bounds) and Python 3.11 or 3.12: the suite also passes on Python 3.12, with
-the same versions except PyYAML 6.0.3 and ijson 3.6.0. Outside conda, `pip install -e .` plus a DSSP >= 4 `mkdssp` on `PATH` (for
-example `apt install dssp`) is enough for the core pipeline; `pip install -e '.[pae]'` adds the
-optional PAE step. For development, `pip install -e '.[dev]'` adds pytest and ruff: `pytest`,
+the same versions except PyYAML 6.0.3. Outside conda, `pip install -e .` plus a DSSP >= 4 `mkdssp` on
+`PATH` (for example `apt install dssp`) is enough for the whole pipeline, the optional PAE step
+included. For development, `pip install -e '.[dev]'` adds pytest and ruff: `pytest`,
 `ruff format --check` and `ruff check` must pass. GitHub Actions runs the three on pushes to
 `main` and on pull requests (`.github/workflows/ci.yml`), in the `environment.yml` environment;
 the tests need no network, and the split integration test runs there with the real MMseqs2 and
@@ -325,11 +325,9 @@ universe manifest relative to its own directory, and `split_manifest.json` and
 their path. Moving a workspace as a whole keeps these paths valid: `afdb split
 --dataset-manifest` resolves them from the manifest's directory.
 
-The PAE tables hashed in `pae_manifest.json` (`step4c_pae_metadata.parquet`,
-`step4c_pae_cif_joined.parquet` and their CSVs) follow the same rule: shard generation ids are
-the sha256 of the parser version and the sorted model_ids, `step4b_local_path` is relative to the
-batch root, the parse times (`parse_elapsed_seconds`, the state's `elapsed`) stay in the model
-shards and the parse state, and the joined table leaves out the step-3 run provenance.
+The PAE table hashed in `pae_manifest.json` (`step4c_pae_metadata.parquet` and its CSV) follows
+the same rule: it holds no time and no path, and the stored PAE files are gzip-compressed without
+file name and with mtime 0.
 
 ## Contact columns
 
@@ -487,53 +485,87 @@ estimate of the download preflight report); per requested model:
 | final outputs and training shards (`final/`) | 17 kB |
 | state, reports, inputs and exports | 8 kB |
 
-`afdb batch pae` gives the PAE download the same free-disk minimum, computed from the batch's
-requested model count with the default values.
+`afdb batch pae` requires the same free disk for the PAE files it has still to download, with
+the default values, which is generous: the stored PAE files of the 10-model sample of
+`examples/` take 2 to 75 kB (85 to 519 residues).
 
 ## PAE (optional step 4)
 
-PAE (predicted aligned error) is not part of the CIF-only dataset. It needs the `pae` extra
-(`pip install -e '.[pae]'`; `environment.yml` already has it) and runs on a COMPLETE batch:
+PAE (predicted aligned error) is not part of the CIF-only dataset. One command adds it to a
+COMPLETE batch:
 
 ```bash
-afdb batch pae --batch-root WORK/b000 --dry-run   # plan: configs, eligible models, pending downloads
-afdb batch pae --batch-root WORK/b000 --yes       # write the configs, download and parse
+afdb batch pae --batch-root WORK/b000 --dry-run   # plan: eligible models, pending downloads
+afdb batch pae --batch-root WORK/b000 --yes       # download, validate and parse
 ```
 
-Without `--yes` (and without `--dry-run`) nothing is written or downloaded. With `--yes` it
-writes `config/step4_prepare_pae.yaml`, `config/step4_download.yaml` and
-`config/step4_parse.yaml` in the batch, then runs the three steps of `afdb.pae`:
+Without `--yes` (and without `--dry-run`) nothing is written or downloaded. The step reads only
+six columns of the batch's step-3 metadata (`model_id`, `model_version`, `parse_status`,
+`monomer_candidate_strict`, `model_length`, `coordinate_sequence_length`), whose universe
+fingerprint must be the batch's, and runs three stages under one lock (`state/step4b/pae.lock`):
 
-| Step | Does | Main outputs |
-|---|---|---|
-| `prepare-pae` | eligibility: `PARSED_OK` and `PARSED_WITH_WARNINGS` strict monomers up to 1,200 residues, first exclusion reason per model | `data/parquet/step4b_pre_pae_eligible_models.parquet`, `data/manifests/step4b_pae_full_manifest.parquet` |
-| `download-pae` | the version-pinned PAE JSON, validated while streaming (square, non-negative, expected size, maximum) and stored gzip-compressed; 2 concurrent downloads with the CIF downloader's rate limit (`rate_limit`: paced request starts, one shared cooldown after an HTTP 429); API fallback at 1 request per second | `data/raw/afdb_pae/json_gz/`, `data/parquet/step4b_pae_full_download_results.parquet` (and CSV) |
-| `parse-pae` | per-model metrics (statistics, quantiles, fractions <= 2-30 A, 9 sequence-separation bands, long range >= 24) and per-residue arrays, joined with the scalar step-3 metadata | `data/parquet/step4c_pae_metadata.parquet`, `data/parquet/step4c_pae_cif_joined.parquet` (and CSVs), shards in `data/parquet/step4c/` |
+1. **Eligibility** (`afdb.pae.eligibility`). A model gets a PAE when it passes four rules; the
+   first one it fails is its exclusion reason:
 
-Each step resumes from its own SQLite state (a resume re-validates every stored PAE file and
-every committed shard), so the same command continues after an interruption; the three steps
-share one lock, `state/step4/pae.lock`. Each step records its identity (inputs, config and the
-sha256 of the afdb source files it runs): a rerun with another identity is refused, so an edited
-config or other code needs the step-4 state of that step removed (`prepare-pae --overwrite`
-rebuilds its two tables, which needs an empty PAE storage). Outputs and counts are recorded in
-`pae_manifest.json` next to `batch_manifest.json`; the core batch outputs are only read, and a
-COMPLETE `pae_manifest.json` makes the command a no-op.
+   | Reason | Rule failed |
+   |---|---|
+   | `NOT_PARSED` | `parse_status` is `PARSED_OK` or `PARSED_WITH_WARNINGS` (the CIF exists and parsed) |
+   | `NOT_STRICT_MONOMER` | `monomer_candidate_strict`: one model, one polymer entity, one polymer chain |
+   | `MODEL_COORDINATE_LENGTH_MISMATCH` | `coordinate_sequence_length` equals `model_length`: the coordinates cover the model's residue range |
+   | `LENGTH_GT_MAXIMUM` | at most 1,200 residues (the universe stops there too) |
 
-The steps can also be run by hand with `afdb step4 prepare-pae|download-pae|parse-pae --config
-...` (`--resume`, `--retry-failed`, `--overwrite` as in `--help`); run this way, the download
-and the parse start at once, without the `--yes` confirmation of `afdb batch pae`.
+   The PAE of an eligible model must be a square matrix of `coordinate_sequence_length` residues.
+2. **Download** (`afdb.pae.download`). The version-pinned PAE JSON of each eligible model, with
+   the CIF downloader's policy: 2 connections, its rate limit and shared HTTP 429 cooldown,
+   retries with backoff for timeouts, transport errors, 5xx and empty or unreadable bodies. A
+   file is stored only after it is validated: one PAE object, a square matrix of finite
+   non-negative numbers of the expected size, within the declared maximum (0.5 A tolerance). It
+   is kept gzip-compressed in `data/raw/afdb_pae/json_gz/` (no file name, mtime 0), written
+   through a temporary file. The SQLite state `state/step4b/pae_download_state.sqlite` records
+   each model with the size and sha256 of its file. An HTTP 404 or 410, or an invalid file, is a
+   definitive failure: the model's row says `DOWNLOAD_FAILED` and why. Any other failure stops
+   the run before the table (exit 5); run the command again later to retry those models.
+3. **Parse** (`afdb.pae.metrics`). Every stored file is read once, checked against the sha256 of
+   its download and validated again (a file that changed is downloaded again by the next run),
+   and the table is written at the end: `data/parquet/step4c_pae_metadata.parquet` and
+   `data/exports/step4c_pae_metadata.csv` (its scalar columns).
+
+The table has one row per model of the batch, sorted by `model_id`. PAE[i][j] is the expected
+position error of residue j when the prediction is aligned on residue i (A; AlphaFold DB gives
+integers, 0 on the diagonal):
+
+| Columns | Content |
+|---|---|
+| `model_id`, `model_version` | the model |
+| `pae_status`, `pae_reason` | `OK`; `EXCLUDED` with the reason above; `DOWNLOAD_FAILED` with `HTTP_404`, `HTTP_410` or the validation failure |
+| `pae_n_res`, `pae_json_sha256` | matrix size; sha256 of the AlphaFold DB file as downloaded |
+| `pae_offdiag_mean`, `_std`, `_max` | the off-diagonal entries (i != j); population standard deviation |
+| `pae_offdiag_q10`, `_q25`, `_median`, `_q75`, `_q90`, `_q95`, `_q99` | their quantiles (numpy, linear interpolation) |
+| `fraction_offdiag_pae_le_{5,10,15,20}` | fraction of them <= 5, 10, 15, 20 A |
+| `pae_upper_lower_mean_difference` | mean over j > i minus mean over j < i |
+| `pae_sep_3_5_*`, `pae_sep_6_11_*`, `pae_sep_12_23_*` | by sequence separation s = \|i - j\|: local, short and medium range, the CASP ranges of the [contact columns](#contact-columns); mean, std, fractions <= 5 and 10 A |
+| `pae_long_range_*` | long range, s >= 24: mean, std, `q25`, `median`, `q75`, fractions <= 5, 10, 15, 20 A |
+| `row_mean_pae`, `column_mean_pae` | per residue (float32 lists, Parquet only): the mean error over the protein when aligned on the residue, and the mean error of the residue over all alignments |
+
+The metrics of an empty set are null (no long range under 25 residues). `pae_manifest.json`,
+next to `batch_manifest.json`, records the outputs and their sha256, the pipeline version, the
+parameters and the counts (eligible, excluded by reason, with PAE metrics, download failures by
+reason). The core batch outputs are only read, and a COMPLETE `pae_manifest.json` makes the
+command a no-op. An interrupted run resumes: the next run downloads only the models whose file
+is not stored yet (or no longer has its recorded size) and parses every stored file again; to
+recompute the table, for example with newer code, remove `pae_manifest.json` and run the command
+again. The download state belongs to the batch's universe; another one is refused.
 
 ## Configuration files
 
-`afdb batch prepare` and `afdb batch pae` write their configs into each batch:
-`config/step3_download.yaml`, `config/step3_parse.yaml` and `config/cif_only_export.yaml`, read
-by the stages of `afdb batch run`, and the step-4 configs. The files in `config/production/`
-document the defaults and are checked by the tests:
+`afdb batch prepare` writes its configs into each batch: `config/step3_download.yaml`,
+`config/step3_parse.yaml` and `config/cif_only_export.yaml`, read by the stages of
+`afdb batch run` (the PAE step has no config: its parameters are constants of `afdb.pae`).
+The file in `config/production/` documents the defaults and is checked by the tests:
 
 | File | Role |
 |---|---|
 | `cif_only_template.yaml` | the batch defaults in one place (universe gates, download, parse, training export) |
-| `step4_prepare_pae.yaml`, `step4_download.yaml`, `step4_parse.yaml` | the PAE step templates that `afdb batch pae` follows, rooted at the repository (`project_root: ../..`) |
 
 The download and parse configs of a batch hold only keys that the code reads; an unknown
 top-level key is a configuration error (exit 2). In `step3_parse.yaml`,
@@ -560,10 +592,6 @@ changing it.
   than the v6 models this pipeline downloads. The per-model training policy mitigates it: every
   active model has a mean pLDDT of at least 70 on its own v6 coordinates (`LOW_MODEL_PLDDT`
   otherwise).
-- **PAE resume after a code update.** Each PAE step records the sha256 of the afdb source files
-  it runs and of its config, which carries the package version in its user agent; after any
-  code update, a reformatting included, a resume is refused until that step's state is removed.
-  This is by design: a PAE table is never assembled from runs of different code.
 - **Audit sensitivity.** Foldseek aligns and scores whole models, low-pLDDT tails included,
   and the TM-scores are normalised by the full lengths, so a disordered tail lowers them;
   Foldseek's `--mask-bfactor-threshold`, which would keep low-pLDDT residues out of the
@@ -572,9 +600,9 @@ changing it.
   MMseqs2 runs with its default `--max-seqs` (300 prefilter hits per query), so
   `seq_max_id_to_train` is the closest train sequence among those hits, an approximation for
   queries with very many homologues in train. Val is not searched against test.
-- **PAE eligibility.** `prepare-pae` accepts `PARSED_WITH_WARNINGS` models as well as
-  `PARSED_OK` ones (`allowed_parse_statuses` of `config/step4_prepare_pae.yaml`), so PAE is
-  also downloaded and parsed for models that the export excludes from training.
+- **PAE eligibility.** `afdb batch pae` accepts `PARSED_WITH_WARNINGS` models as well as
+  `PARSED_OK` ones, so PAE is also downloaded and parsed for models that the export excludes
+  from training; filter the table on the training models when needed.
 - **Download state writes.** The download state commits every state change of every model in its
   own SQLite transaction with `synchronous=FULL` (an fsync each), from the asyncio loop of the
   downloader: negligible at the 2 default connections, a limit if the concurrency were raised

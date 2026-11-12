@@ -30,7 +30,7 @@ jobs:
           environment-file: environment.yml
           cache-environment: true
       - name: Install the package
-        run: pip install -e ".[dev,pae]"
+        run: pip install -e ".[dev]"
       - name: ruff format
         run: ruff format --check .
       - name: ruff check

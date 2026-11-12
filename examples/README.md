@@ -172,7 +172,7 @@ The layout follows the workspace: `b000/` is the batch root, the rest sit at the
 | [`split/split_manifest.json`](split/split_manifest.json) | the parameters of the assignment and of the audit (the fold_novel check under `audit.structure.fold_novel_check`), tool names, versions and arguments, rounds, counts per split before (`initial`) and after (`final`) the audit, the audited val/test models with a structural hit to train (`audit.similarity`), and the tiers: counts, `scope`, `provisional`, `train_coverage`, `fold_novel_check`, `searches`; output hashes. Paths relative to `split/`. The rules are in [docs/OPERATIONS.md](../docs/OPERATIONS.md#split-tiers-and-their-sensitivity) |
 | [`split/leakage_pairs.tsv`](split/leakage_pairs.tsv) | every pair at or above its threshold: `round`, `kind` (sequence or structure), `search` (prefilter for the rounds, exhaustive for the fold_novel check), `enforced`, `query`, `query_rep_id`, `query_split`, `target`, `target_rep_id`, `score`, `identity`, `qcov`, `tcov`, `qtmscore`, `ttmscore`. Here 65 structure pairs (63 of round 1, 2 of the check), none enforced |
 | [`pae/step4c_pae_metadata.csv`](pae/step4c_pae_metadata.csv) | PAE metrics of 10 models, see below |
-| [`pae/AF-A0A401H930-F1-predicted_aligned_error_v6.json.gz`](pae/AF-A0A401H930-F1-predicted_aligned_error_v6.json.gz) | the AlphaFold DB PAE file of AF-A0A401H930-F1 (252 residues), gzip-compressed as `afdb step4 download-pae` stores it: `predicted_aligned_error` (252 x 252, A) and `max_predicted_aligned_error` |
+| [`pae/AF-A0A401H930-F1-predicted_aligned_error_v6.json.gz`](pae/AF-A0A401H930-F1-predicted_aligned_error_v6.json.gz) | the AlphaFold DB PAE file of AF-A0A401H930-F1 (252 residues), gzip-compressed as `afdb batch pae` stores it: `predicted_aligned_error` (252 x 252, A) and `max_predicted_aligned_error` |
 
 Not included, to keep the folder small: the CIF files, the full metadata Parquet, the full
 training shard (3.5 MB), `cluster_split.parquet` (1.8 MB, every cluster of the universe; its val
@@ -203,27 +203,26 @@ code writes, that they agree with the manifests and that they hold no absolute h
 all of them also in the 200 above), run with `afdb batch prepare --count 10`, `afdb batch run`
 and `afdb batch pae --yes` (see [docs/OPERATIONS.md](../docs/OPERATIONS.md#pae-optional-step-4));
 the 200-model demo did not download PAE. Its PAE files were downloaded by development version
-0.1.0; `step4c_pae_metadata.csv` was regenerated from them with the code of release 0.2.0 by an offline
-`afdb batch pae --yes` that served the stored files to the downloader instead of AlphaFold DB.
+0.1.0; `step4c_pae_metadata.csv` was regenerated from them with the code of this repository by an
+offline `afdb batch pae --yes` that served the stored files to the downloader instead of
+AlphaFold DB.
 
-`step4c_pae_metadata.csv` (the CSV export of `data/parquet/step4c_pae_metadata.parquet`) has one
-row per model:
+`step4c_pae_metadata.csv` is the CSV export of `data/parquet/step4c_pae_metadata.parquet`: one row
+per model of the batch, every column of the table except the two per-residue profiles
+(`row_mean_pae`, `column_mean_pae`, float32 lists in the Parquet file only). Here every model is
+eligible and `pae_status` is `OK`:
 
-- download record: `step4b_local_path` (relative to the batch root), `step4b_gzip_bytes`,
-  `step4b_gzip_sha256`, `step4b_raw_bytes`, `step4b_raw_sha256`, `step4b_pae_n_res`,
-  `step4b_max_pae`, `step4b_download_state`;
-- parse state and provenance: `pae_parse_state`, `step4c_generation_id` (the sha256 of the parser
-  version and the models of its shard generation, the same for every run),
-  `pae_parse_reason_code`, the schema versions and fingerprints, `step4c_pipeline_version`; no
-  parse times, which stay in the shards and the parse state;
-- metrics: `pae_n_res`, `pae_mean`, `pae_std`, `pae_min`, `pae_max_observed`, the quantiles
-  `pae_q05` to `pae_q99`, `fraction_pae_le_{2,5,10,15,20,25,30}`, the off-diagonal fractions,
-  `pae_upper_triangle_mean`/`pae_lower_triangle_mean`, nine sequence-separation bands
-  (`pae_sep_0_*` to `pae_sep_192_plus_*`: count, mean, std, min, max, fractions <= 5, 10, 15,
-  20 A) and the long-range block `pae_long_range_*` (|i - j| >= 24, the CASP long range of the
-  contact columns).
+- `model_id`, `model_version`, `pae_status` and `pae_reason` (null for `OK`), `pae_n_res`,
+  `pae_json_sha256` (the AlphaFold DB file as downloaded);
+- the off-diagonal entries: `pae_offdiag_mean`, `_std`, `_max`, the quantiles `pae_offdiag_q10`
+  to `_q99` and `fraction_offdiag_pae_le_{5,10,15,20}`; `pae_upper_lower_mean_difference`;
+- by sequence separation, the CASP ranges of the contact columns: `pae_sep_3_5_*`,
+  `pae_sep_6_11_*` and `pae_sep_12_23_*` (mean, std, fractions <= 5 and 10 A), and the long range
+  `pae_long_range_*` (|i - j| >= 24: mean, std, `q25`, `median`, `q75`, fractions <= 5, 10, 15,
+  20 A).
 
-The 10 models have 85 to 519 residues and a mean PAE of 2.8 to 6.5 A.
+[docs/OPERATIONS.md](../docs/OPERATIONS.md#pae-optional-step-4) defines every column. The 10
+models have 85 to 519 residues and a mean off-diagonal PAE of 2.8 to 6.5 A.
 
 ## Data license and attribution
 

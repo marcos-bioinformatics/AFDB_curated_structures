@@ -4,93 +4,13 @@ import argparse
 import json
 import sys
 import traceback
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from .config import (
-    PreflightBlocked,
     RuntimeFailure,
-    config_path,
     exit_code,
-    find_project_root,
-    load_yaml_strict,
 )
-
-
-# The result and the config preflight of the afdb step4 commands (afdb.steps.step4_pae), which
-# print the result as a JSON summary (_dispatch, _summary, _step4); no other command uses them.
-@dataclass
-class CommandResult:
-    command: str
-    config: Path
-    project_root: Path
-    dry_run: bool
-    status: str = "PASS"
-    resume: bool = False
-    overwrite: bool = False
-    inputs: list[str] = field(default_factory=list)
-    outputs: list[str] = field(default_factory=list)
-    counts: dict[str, Any] = field(default_factory=dict)
-    report: str | None = None
-
-
-def read_and_preflight(
-    config_file: str | Path,
-    command_key: str,
-    required_inputs: list[str],
-    outputs: list[str],
-    dry_run: bool,
-    command: str,
-    resume: bool = False,
-    overwrite: bool = False,
-) -> tuple[dict[str, Any], CommandResult]:
-    path = Path(config_file).expanduser().resolve()
-    cfg = load_yaml_strict(path, command_key)
-    root = find_project_root(path)
-    input_paths = [config_path(cfg, root, key) for key in required_inputs]
-    output_paths = [config_path(cfg, root, key) for key in outputs]
-    result = CommandResult(
-        command=command,
-        config=path,
-        project_root=root,
-        dry_run=dry_run,
-        resume=resume,
-        overwrite=overwrite,
-        inputs=[str(p.relative_to(root)) for p in input_paths],
-        outputs=[str(p.relative_to(root)) for p in output_paths],
-    )
-    missing = [str(p.relative_to(root)) for p in input_paths if not p.exists()]
-    if missing:
-        raise PreflightBlocked("missing upstream inputs: " + ", ".join(missing))
-    return cfg, result
-
-
-STEP4_DRY_RUN = "validate the config and its inputs without writing or using the network"
-RESUME = "resume from the validated state"
-
-
-def _leaf(
-    parent,
-    name: str,
-    help_text: str,
-    *,
-    resume: str | None = None,
-    retry: bool = False,
-    overwrite: bool = False,
-):
-    """A step4 command; resume is the help of its --resume (None: no --resume)."""
-    parser = parent.add_parser(name, help=help_text, description=help_text)
-    parser.set_defaults(handler=_step4)
-    parser.add_argument("--config", required=True, help="configuration YAML")
-    parser.add_argument("--dry-run", action="store_true", help=STEP4_DRY_RUN)
-    if resume:
-        parser.add_argument("--resume", action="store_true", help=resume)
-    if retry:
-        parser.add_argument("--retry-failed", action="store_true", help="retry the recorded failures")
-    if overwrite:
-        parser.add_argument("--overwrite", action="store_true", help="rebuild incompatible outputs")
-    return parser
 
 
 def _command(parent, name: str, help_text: str, handler, *paths: tuple[str, str]):
@@ -216,13 +136,6 @@ def build_parser() -> argparse.ArgumentParser:
         heavy.add_argument(
             "--threads", type=_positive_int, default=8, help="DuckDB threads (default %(default)s)"
         )
-    step4 = steps.add_parser("step4", help="PAE preparation, download and parsing")
-    s4 = step4.add_subparsers(dest="command", required=True)
-    _leaf(s4, "prepare-pae", "Build the PAE eligibility and manifest", overwrite=True)
-    _leaf(s4, "download-pae", "Download and validate the PAE files", resume=RESUME, retry=True)
-    _leaf(
-        s4, "parse-pae", "Parse the PAE files and join them with the CIF metadata", resume=RESUME, retry=True
-    )
     batch = steps.add_parser("batch", help="production batches")
     b = batch.add_subparsers(dest="command", required=True)
     batch_root = ("--batch-root", "the batch workspace (afdb batch prepare: WORKSPACE_ROOT/BATCH_ID)")
@@ -300,32 +213,33 @@ def build_parser() -> argparse.ArgumentParser:
     pae = _command(
         b,
         "pae",
-        "Optional step 4 (PAE) of a COMPLETE batch: write its configs and run "
-        "prepare-pae, download-pae and parse-pae (resume)",
+        "Optional step 4 (PAE) of a COMPLETE batch: download the predicted aligned error of its "
+        "eligible models and summarise it in one table (resumes)",
         _batch_pae,
         batch_root,
     )
     pae.add_argument(
         "--dry-run",
         action="store_true",
-        help="show the plan (configs, eligible models, pending downloads) without writing "
-        "or using the network",
+        help="show the plan (eligible models, pending downloads) without writing or using the network",
     )
     pae.add_argument(
         "--yes",
         action="store_true",
-        help="approve the full PAE download and parse of this run; without --yes (and without "
-        "--dry-run) nothing is written or downloaded",
+        help="approve the PAE download and parse of this run; without --yes (and without --dry-run) "
+        "nothing is written or downloaded",
     )
     pae.epilog = (
-        "Writes config/step4_prepare_pae.yaml, config/step4_download.yaml and config/step4_parse.yaml "
-        "inside the batch: the config/production templates with the batch paths and, like the CIF "
-        "downloader, 2 concurrent downloads, its rate limit, 1 API request per second and a free-disk "
-        "minimum proportional to the batch. Then runs the three steps; each one resumes from its own state. "
-        "Existing configs that differ are refused: their sha256 is part of each step's identity. Records "
-        "outputs and counts in pae_manifest.json, next to batch_manifest.json, without touching the "
-        "batch outputs; with a COMPLETE pae_manifest.json nothing is repeated. Requires the optional "
-        "extra: pip install 'afdb-curated-structures[pae]'."
+        "Eligible: the PARSED_OK and PARSED_WITH_WARNINGS strict monomers of the step-3 metadata whose "
+        "coordinates cover their residue range, up to 1,200 residues; every other model gets its "
+        "exclusion reason. The PAE files are downloaded like the CIF files (2 connections, the same rate "
+        "limit and HTTP 429 cooldown), validated before they are stored and kept gzip-compressed in "
+        "data/raw/afdb_pae/json_gz; the download resumes from state/step4b. Writes "
+        "data/parquet/step4c_pae_metadata.parquet (and its CSV) with one row per model, and "
+        "pae_manifest.json next to batch_manifest.json, without touching the batch outputs; with a "
+        "COMPLETE pae_manifest.json nothing is repeated. Downloads that failed for a reason that may "
+        "pass (HTTP 429 budget, 5xx, timeouts...) stop the run before the table (exit 5): run it again "
+        "later. HTTP 404/410 and invalid PAE files are recorded as DOWNLOAD_FAILED rows."
     )
     finalize = _command(b, "finalize", "Finalize the dataset from COMPLETE batches", _batch_finalize)
     finalize.add_argument(
@@ -574,52 +488,6 @@ def _split(args: argparse.Namespace) -> int:
     )
     _print(document)
     return 1 if document["status"] == "NOT_CONVERGED" else 0
-
-
-def _dispatch(args: argparse.Namespace) -> CommandResult:
-    kwargs = {"dry_run": args.dry_run}
-    if hasattr(args, "resume"):
-        kwargs["resume"] = args.resume
-    if hasattr(args, "retry_failed"):
-        kwargs["retry_failed"] = args.retry_failed
-    if hasattr(args, "overwrite"):
-        kwargs["overwrite"] = args.overwrite
-    # The PAE step is optional: its dependencies are in the "pae" extra.
-    from .pae import require_pae_extra
-
-    require_pae_extra()
-    from .steps import step4_pae
-
-    run = {
-        "prepare-pae": step4_pae.prepare,
-        "download-pae": step4_pae.download,
-        "parse-pae": step4_pae.parse,
-    }[args.command]
-    return run(args.config, **kwargs)
-
-
-def _summary(result: CommandResult) -> str:
-    payload = {
-        "command": result.command,
-        "config": str(result.config),
-        "project_root": str(result.project_root),
-        "dry_run": result.dry_run,
-        "resume": result.resume,
-        "overwrite": result.overwrite,
-        "status": result.status,
-        "inputs": result.inputs,
-        "outputs": result.outputs,
-        "counts": result.counts,
-        "report": result.report,
-        "exit_code": 0,
-    }
-    return json.dumps(payload, indent=2, sort_keys=True)
-
-
-def _step4(args: argparse.Namespace) -> int:
-    """afdb step4 <command>: one PAE step (afdb.steps.step4_pae), its summary JSON on stdout."""
-    print(_summary(_dispatch(args)))
-    return 0
 
 
 def run_handler(args: argparse.Namespace) -> int:

@@ -47,10 +47,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Optional step 4: PAE download and parsing (afdb.pae).
-pae = [
-  "ijson>=3.5.1",
-]
 # Development: the test suite and the formatter/linter (ruff format --check, ruff check). ruff stays
 # within 0.17: its minor versions change the formatting and the rules.
 dev = [

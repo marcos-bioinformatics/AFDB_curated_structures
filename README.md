@@ -78,7 +78,7 @@ dataset.
 | `afdb batch complete` | The complete stage alone: validates the batch and marks it COMPLETE | `<batch>/batch_manifest.json` |
 | `afdb batch finalize` | Checks the COMPLETE batches and writes the dataset manifest | `dataset_manifest.json` |
 | `afdb split` | Assigns train / validation / test by cluster and audits the batches | `cluster_split.parquet`, `model_split.parquet`, `split_manifest.json` |
-| `afdb batch pae` | Optional: downloads and summarises the PAE of a COMPLETE batch | `pae_manifest.json`, PAE tables |
+| `afdb batch pae` | Optional: downloads and summarises the PAE of a COMPLETE batch | `pae_manifest.json`, `step4c_pae_metadata.parquet` |
 
 `afdb <command> --help` documents every option. The stages of a batch read their settings
 from the configs that `afdb batch prepare` writes into it (`<batch>/config/`).
