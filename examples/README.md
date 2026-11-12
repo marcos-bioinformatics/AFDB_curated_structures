@@ -76,13 +76,13 @@ runs of the same batch write byte-identical files in `final/`, except `provenanc
 
 WSL2 (Ubuntu 22.04) on a 20-thread machine, default settings: 2 download connections, 8 parse
 workers, 8 split threads. The download was measured on 2026-10-30 by an earlier version of the
-script, which ran the download stage by itself (`afdb step3 download-cif`, from the batch root)
-before `afdb batch run`; the other rows are those of the regeneration.
+script, which ran the download stage by itself (a command of the development versions) before
+`afdb batch run`; the other rows are those of the regeneration.
 
 | Step | Wall time | Exit code |
 |---|---:|---:|
 | `afdb batch prepare` | 13 s | 0 |
-| `afdb step3 download-cif` (2026-10-30) | 197.4 s | 0 |
+| download stage alone (2026-10-30) | 197.4 s | 0 |
 | `--retry-failed` | not needed | - |
 | `afdb batch run` (download resume, parse, export, compact, complete) | 53 s | 0 |
 | `afdb batch finalize` | 1 s | 0 |

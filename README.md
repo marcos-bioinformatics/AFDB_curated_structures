@@ -74,12 +74,14 @@ dataset.
 | `afdb members` | Expands the `cluFlag` 1 members (file 1) of the selected clusters | `afdb_cluster_members_avgplddt_gt85.parquet` |
 | `afdb universe` | Joins the members with `accession_ids.csv`, applies the model rules and ranks the models | `afdb_production_model_universe_avgplddt_gt85.parquet`, `production_universe_manifest.json` |
 | `afdb batch prepare` | Cuts a slice of the universe by rank into its own workspace | `<batch>/batch_manifest.json` |
-| `afdb batch run` | Downloads, parses, exports, compacts and completes the batch; resumes where it stopped | `<batch>/final/` |
+| `afdb batch run` | Downloads, parses, exports, compacts and completes the batch, the only way to run these stages; resumes where it stopped | `<batch>/final/` |
+| `afdb batch complete` | The complete stage alone: validates the batch and marks it COMPLETE | `<batch>/batch_manifest.json` |
 | `afdb batch finalize` | Checks the COMPLETE batches and writes the dataset manifest | `dataset_manifest.json` |
 | `afdb split` | Assigns train / validation / test by cluster and audits the batches | `cluster_split.parquet`, `model_split.parquet`, `split_manifest.json` |
 | `afdb batch pae` | Optional: downloads and summarises the PAE of a COMPLETE batch | `pae_manifest.json`, PAE tables |
 
-`afdb <command> --help` documents every option.
+`afdb <command> --help` documents every option. The stages of a batch read their settings
+from the configs that `afdb batch prepare` writes into it (`<batch>/config/`).
 
 ## Installation
 

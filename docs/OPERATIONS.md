@@ -116,9 +116,9 @@ root.
 
    It runs download, parse, export, compact and complete in order, prints one line per stage on
    stdout (the stages' own JSON reports and logs go to stderr) and stops at the first failing
-   stage with its exit code. Every stage resumes, so after an
-   interruption or a failure the same command continues where the batch stopped. A COMPLETE
-   batch is not run again. Parse failures and *definitive* download failures (the model or
+   stage with its exit code and a one-line message on stderr. Every stage resumes, so after an
+   interruption (`Ctrl+C`) or a failure the same command continues where the batch stopped. A
+   COMPLETE batch is not run again. Parse failures and *definitive* download failures (the model or
    that version is absent from AlphaFold DB) do not stop the batch: they become exclusions, the
    batch completes and `batch_manifest.json` counts them in `permanent_failures`. *Transient*
    download failures (a spent HTTP 429 budget, 5xx, timeouts...) do not show that a model is
@@ -154,10 +154,13 @@ root.
      (also available alone as `afdb batch complete`, which applies the same rule to transient
      download failures and takes the same `--accept-transient-failures`).
 
-   The individual stages can also be run by hand from the batch root, for example
-   `afdb step3 download-cif --config config/step3_download.yaml` or `afdb export ...`
-   (`afdb export` reads the exact exclusion reasons from the download and parse states of
-   `--batch-root`, by default the marked workspace that holds `--model-metadata`).
+   `afdb batch run` is the only way to run the stages: they have no command of their own, except
+   the complete stage, also available as `afdb batch complete`. Each stage reads its config in
+   the batch, so a setting is changed there before the run reaches the stage:
+   `config/step3_download.yaml` (download), `config/step3_parse.yaml` (parse) and
+   `config/cif_only_export.yaml` (export and compact: `min_model_plddt`,
+   `training_models_per_backbone_shard`). The export takes the exact exclusion reasons from the
+   download and parse states of the batch.
 
 3. **Finalize** the dataset once the batches are COMPLETE (offline, no parsing):
 
@@ -189,7 +192,8 @@ them and the split audit reads them. Never resume a batch whose CIF files were d
 purpose; if they are removed from a validated batch, keep its SQLite state, Parquet files,
 manifests and reports, and record that a reparse needs a new download.
 
-Only one Step 3 process may work in a batch at a time (lock file `.afdb-step3.lock`).
+Only one download or parse may work in a batch at a time (lock file `.afdb-step3.lock`): a second
+`afdb batch run` on the same batch stops with exit code 6.
 
 ## Split tiers and their sensitivity
 
@@ -371,8 +375,8 @@ DSSP 4.0.4, about 0.2 s per model) runs unchanged.
 
 - **Download** always resumes from its SQLite state (`state/step3b/full_download_state.sqlite`):
   verified files are skipped, interrupted ones are fetched again. Models recorded as permanent
-  failures are skipped too; `afdb step3 download-cif --config config/step3_download.yaml
-  --retry-failed`, run from the batch root, puts them back to pending and fetches them again.
+  failures are skipped too; `afdb batch run --retry-failed` puts them back to pending and
+  fetches them again (see *Retry a batch* below).
 - The download status in `reports/step3b_full_download_result.json` is `COMPLETE` when every
   model is downloaded, `COMPLETE_WITH_ISOLATED_FAILURES` when at least 98% are and
   `FAIL_SYSTEMIC` (the step fails) below 98%. With `continue_on_permanent_failure: true` (the
@@ -380,9 +384,9 @@ DSSP 4.0.4, about 0.2 s per model) runs unchanged.
   permanent failure; those failures become export exclusions, and the complete stage then
   decides by their class: only definitive ones (or accepted transient ones) let the batch
   complete. Otherwise run it again later.
-- **Parse**: `--resume` skips the models already parsed, failures included; `--retry-failed`
-  also skips the parsed ones but parses the failed ones again. Without either flag, a state that
-  already holds parsed models blocks the run (exit 3). `afdb batch run` parses with `--resume`.
+- **Parse** always resumes from its SQLite state (`state/step3c/parse_state.sqlite`): the models
+  already parsed, failures included, are skipped, and the committed canonical shards are kept.
+  `afdb batch run --retry-failed` also parses the failed ones again.
 - **Retry a batch**: `afdb batch run --batch-root WORK/b000 --retry-failed` works on a
   COMPLETE or a partial batch. It downloads the permanent download failures again and parses
   the parse failures again (and the newly downloaded models), then exports, compacts and
@@ -403,7 +407,9 @@ DSSP 4.0.4, about 0.2 s per model) runs unchanged.
 Exit codes, for every command: 0 success, 2 arguments or configuration, 3 blocked preflight
 (for example missing upstream inputs, an output that would be overwritten or insufficient
 disk), 4 integrity or identity mismatch, 5 runtime failure, 6 lock held, 130 interrupted. The
-failure is reported in one line on stderr (the `step3`/`step4` commands print a JSON summary).
+failure is reported in one line on stderr, `afdb <command>: <error type>: <message>` (a
+traceback precedes it only for an unexpected error type); `afdb batch run` also names the
+failing stage in its summary on stdout.
 
 ## Download rate-limit policy
 
@@ -519,22 +525,22 @@ and the parse start at once, without the `--yes` confirmation of `afdb batch pae
 
 ## Configuration files
 
-`afdb batch prepare` and `afdb batch pae` write their configs into each batch; the files in
-`config/production/` are the same configurations rooted at the repository (`project_root:
-../..`) and are checked by the tests:
+`afdb batch prepare` and `afdb batch pae` write their configs into each batch:
+`config/step3_download.yaml`, `config/step3_parse.yaml` and `config/cif_only_export.yaml`, read
+by the stages of `afdb batch run`, and the step-4 configs. The files in `config/production/`
+document the defaults and are checked by the tests:
 
 | File | Role |
 |---|---|
 | `cif_only_template.yaml` | the batch defaults in one place (universe gates, download, parse, training export) |
-| `step3_download.yaml`, `step3_parse.yaml` | Step 3 configs for a run at the repository root; the base of the offline smoke test |
-| `step4_prepare_pae.yaml`, `step4_download.yaml`, `step4_parse.yaml` | the PAE step templates that `afdb batch pae` follows |
+| `step4_prepare_pae.yaml`, `step4_download.yaml`, `step4_parse.yaml` | the PAE step templates that `afdb batch pae` follows, rooted at the repository (`project_root: ../..`) |
 
-The Step 3 configs hold only keys that the code reads; an unknown top-level key is a
-configuration error (exit 2). In `step3_parse.yaml`, `qc.ca_ca_min_warning`/`ca_ca_max_warning`
-(2.5-4.5 A) and `qc.c_n_min_warning`/`c_n_max_warning` (1.0-1.8 A) bound the consecutive CA-CA and
-C-N distances outside which a pair is an intrachain break (`INTRACHAIN_BREAKS`). In
-`step3_download.yaml`, `storage.shard_characters` must be 2, the layout that the parse and the
-split read.
+The download and parse configs of a batch hold only keys that the code reads; an unknown
+top-level key is a configuration error (exit 2). In `step3_parse.yaml`,
+`qc.ca_ca_min_warning`/`ca_ca_max_warning` (2.5-4.5 A) and `qc.c_n_min_warning`/`c_n_max_warning`
+(1.0-1.8 A) bound the consecutive CA-CA and C-N distances outside which a pair is an intrachain
+break (`INTRACHAIN_BREAKS`). In `step3_download.yaml`, `storage.shard_characters` must be 2, the
+layout that the parse and the split read.
 
 The parse workers (8) and the shard sizes are conservative defaults, not tuned to a host;
 benchmark the worker count (for example 8, 12, 16, 20 and 24) on the target machine before
