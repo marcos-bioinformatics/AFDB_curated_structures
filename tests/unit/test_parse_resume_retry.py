@@ -2,17 +2,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from pathlib import Path
 
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 import yaml
 
-from afdb import cli
+from afdb import batch, parse
 from afdb.batch import prepare_batch
-from afdb.config import load_yaml_strict
+from afdb.config import PreflightBlocked, load_yaml_strict
 from afdb.download import prepare as prepare_download
 from afdb.download import raw_path
 from afdb.parse import COORDINATE_FIELDS, PARSER_VERSION, backbone_shards_dir, model_shards_dir
@@ -134,10 +136,15 @@ def _workspace(tmp_path: Path) -> tuple[Path, Path, dict[str, Path]]:
     document = yaml.safe_load(config.read_text())
     document["parallel"]["default_max_workers_laptop"] = 1
     document["parallel"]["models_per_output_shard"] = 2
-    # models_per_batch no longer sizes the shards.
-    document["parallel"]["models_per_batch"] = 1
     config.write_text(yaml.safe_dump(document, sort_keys=False))
     return root, config, cifs
+
+
+def _parse(root: Path, *, retry_failed: bool = False) -> str:
+    """The parse stage of afdb batch run (it always resumes): the parse status counts of its
+    summary line, without the count of models without DSSP (which depends on the mkdssp build)."""
+    manifest = json.loads((root / "batch_manifest.json").read_text())
+    return re.sub(r", \d+ without DSSP$", "", batch._parse(root, manifest, retry_failed=retry_failed))
 
 
 def _states(root: Path) -> dict[str, str]:
@@ -166,12 +173,9 @@ def _metadata(root: Path) -> pd.DataFrame:
     return pd.read_parquet(root / "data/parquet/step3c_model_metadata.parquet").set_index("model_id")
 
 
-def test_parse_writes_shards_of_models_per_output_shard_without_pilot_artefacts(
-    tmp_path: Path, capsys
-) -> None:
-    root, config, _ = _workspace(tmp_path)
-    assert cli.main(["step3", "parse-cif", "--config", str(config)]) == 0
-    assert "parallel.models_per_batch=1 is obsolete and ignored" in capsys.readouterr().err
+def test_parse_writes_shards_of_models_per_output_shard_without_pilot_artefacts(tmp_path: Path) -> None:
+    root, _, _ = _workspace(tmp_path)
+    assert _parse(root) == "4 PARSED_OK, 1 PARSE_FAILED"
     # A9: 5 models in model_id order, 2 per canonical shard.
     model_shards = _shards(model_shards_dir(root))
     assert sorted(len(ids) for ids in model_shards.values()) == [1, 2, 2]
@@ -196,26 +200,28 @@ def test_parse_writes_shards_of_models_per_output_shard_without_pilot_artefacts(
 
 def test_resume_skips_parsed_models_and_retry_failed_parses_the_failures_again(tmp_path: Path) -> None:
     root, config, cifs = _workspace(tmp_path)
-    argv = ["step3", "parse-cif", "--config", str(config)]
-    assert cli.main(argv) == 0
+    assert _parse(root) == "4 PARSED_OK, 1 PARSE_FAILED"
     states = _states(root)
     assert states.pop(FAILING) == "PARSE_FAILED" and set(states.values()) == {"OUTPUT_WRITTEN"}
     assert _metadata(root).parse_status[FAILING] == "PARSE_FAILED"
     before = _fingerprint(model_shards_dir(root))
 
-    # Without --resume a state that already holds parsed models blocks the run (exit 3).
-    assert cli.main(argv) == 3
+    # parse_all refuses, unless it resumes, a state that already holds parsed models (exit 3).
+    with run_lock(root, "parse") as lock, pytest.raises(PreflightBlocked, match="5 parsed models"):
+        parse.parse_all(root, load_yaml_strict(config, "step3_parse"), lock, 1, 2)
     assert _fingerprint(model_shards_dir(root)) == before
 
-    # The CIF is fixed (a transient failure, say). --resume skips every parsed model, failures included.
+    # The CIF is fixed (a transient failure, say). The stage resumes: it skips every parsed model,
+    # failures included.
     cifs[FAILING].write_text(_cif(FAILING, "QRETRY0001", 4), encoding="utf-8")
-    assert cli.main([*argv, "--resume"]) == 0
+    assert _parse(root) == "4 PARSED_OK, 1 PARSE_FAILED"
     assert _states(root)[FAILING] == "PARSE_FAILED"
     assert _fingerprint(model_shards_dir(root)) == before
     assert _metadata(root).parse_status[FAILING] == "PARSE_FAILED"
 
-    # --retry-failed parses only the failure again; its old row leaves the shard it shared.
-    assert cli.main([*argv, "--retry-failed"]) == 0
+    # retry_failed (afdb batch run --retry-failed) parses only the failure again; its old row
+    # leaves the shard it shared.
+    assert _parse(root, retry_failed=True) == "5 PARSED_OK"
     assert set(_states(root).values()) == {"OUTPUT_WRITTEN"}
     model_shards = _shards(model_shards_dir(root))
     ids = sum(model_shards.values(), [])
@@ -236,6 +242,6 @@ def test_resume_skips_parsed_models_and_retry_failed_parses_the_failures_again(t
     assert sorted(backbone_ids) == sorted(cifs)
     # Nothing is left to retry: a second retry parses nothing and changes nothing.
     final = (root / "data/parquet/step3c_model_metadata.parquet").stat().st_mtime_ns
-    assert cli.main([*argv, "--retry-failed"]) == 0
+    assert _parse(root, retry_failed=True) == "5 PARSED_OK"
     assert _fingerprint(model_shards_dir(root)) == after
     assert (root / "data/parquet/step3c_model_metadata.parquet").stat().st_mtime_ns == final

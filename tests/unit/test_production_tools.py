@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,7 +18,6 @@ from afdb.config import (
     ConfigurationError,
     IntegrityError,
     PreflightBlocked,
-    RuntimeFailure,
     find_project_root,
     load_yaml_strict,
     sha256_file,
@@ -553,13 +551,23 @@ def _prepared_batch(tmp_path: Path) -> Path:
 
 
 def _fake_stages(monkeypatch, root: Path, calls: list, *, downloaded: int) -> None:
-    from afdb.steps import step3_download_cif, step3_parse_cif
+    """The download and parse stages run with their real config checks and lock, around a fake
+    downloader (one permanent failure: FAIL_SYSTEMIC, code 2) and parser; the other stages are
+    fakes."""
+    from afdb import parse
 
-    def download(config, **kwargs):
+    def prepare(root, config, process_lock):
+        # The download manifest, state and storage that the parse requires as its inputs.
+        for key in ("full_manifest", "full_state"):
+            (root / config[key]).parent.mkdir(parents=True, exist_ok=True)
+            (root / config[key]).touch()
+        (root / config["storage"]["root"]).mkdir(parents=True, exist_ok=True)
+
+    def download_all(root, config, process_lock, **kwargs):
+        process_lock.assert_held()
         calls.append(("download", kwargs))
         report = root / "reports/step3b_full_download_result.json"
         report.parent.mkdir(exist_ok=True)
-        previous = report.stat().st_mtime_ns if report.is_file() else 0
         report.write_text(
             json.dumps(
                 {
@@ -567,24 +575,24 @@ def _fake_stages(monkeypatch, root: Path, calls: list, *, downloaded: int) -> No
                     "scope_models": 2,
                     "downloaded_unparsed": downloaded,
                     "permanent_failures": 1,
-                    "retried_failed": int(kwargs.get("retry_failed", False)),
+                    "retried_failed": int(kwargs["retry_failed"]),
                     "recovered_failed": 0,
                 }
             )
         )
-        # A new mtime, as a real run (longer than the file system's timestamp step) leaves.
-        stamp = max(time.time_ns(), previous + 1)
-        os.utime(report, ns=(stamp, stamp))
-        raise RuntimeFailure("the internal runner exited with code 2")
+        return 2
 
-    def parse(config, **kwargs):
+    def parse_all(root, config, process_lock, workers, models_per_shard, **kwargs):
+        process_lock.assert_held()
         calls.append(("parse", kwargs))
+        assert (workers, models_per_shard) == (8, 200)
         (root / "reports/step3c_full_parse_summary.json").write_text(
             json.dumps({"status_counts": {"FILE_MISSING": 1, "PARSED_OK": 1}})
         )
 
-    monkeypatch.setattr(step3_download_cif, "run", download)
-    monkeypatch.setattr(step3_parse_cif, "run", parse)
+    monkeypatch.setattr(download, "prepare", prepare)
+    monkeypatch.setattr(download, "download_all", download_all)
+    monkeypatch.setattr(parse, "parse_all", parse_all)
     monkeypatch.setattr(
         batch,
         "export_cif_only",
@@ -619,7 +627,9 @@ def test_batch_run_continues_past_permanent_download_failures(tmp_path: Path, mo
     _fake_stages(monkeypatch, root, calls, downloaded=1)
     assert cli.main(["batch", "run", "--batch-root", str(root)]) == 0
     assert [name for name, _ in calls] == ["download", "parse", "export", "compact", "complete"]
-    assert calls[0][1] == calls[1][1] == {"resume": True, "retry_failed": False}
+    # The download always resumes from its state; the parse resumes too.
+    assert calls[0][1] == {"retry_failed": False}
+    assert calls[1][1] == {"resume": True, "retry_failed": False}
     assert calls[2][1] == (
         root / "batch_selection.parquet",
         root / "data/parquet/step3c_model_metadata.parquet",
@@ -676,7 +686,8 @@ def test_batch_run_stops_at_the_first_real_failure(
     _fake_stages(monkeypatch, root, calls, downloaded=downloaded)
     assert run_batch(root) == 5
     assert [name for name, _ in calls] == ["download"]
-    assert "download  FAIL  RuntimeFailure" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert f"download  FAIL  RuntimeFailure: the download reported FAIL_SYSTEMIC: {downloaded} of 2" in out
 
 
 def _set_status(root: Path, status: str, **fields) -> None:
@@ -685,18 +696,16 @@ def _set_status(root: Path, status: str, **fields) -> None:
 
 
 def test_batch_run_retry_failed_reopens_a_complete_batch(tmp_path: Path, monkeypatch, capsys) -> None:
-    from afdb.steps import step3_download_cif
-
     root = _prepared_batch(tmp_path)
     calls, statuses = [], []
     _fake_stages(monkeypatch, root, calls, downloaded=1)
-    fake_download = step3_download_cif.run
+    fake_download = download.download_all
 
-    def download(config, **kwargs):
+    def download_all(*args, **kwargs):
         statuses.append(json.loads((root / "batch_manifest.json").read_text())["status"])
-        return fake_download(config, **kwargs)
+        return fake_download(*args, **kwargs)
 
-    monkeypatch.setattr(step3_download_cif, "run", download)
+    monkeypatch.setattr(download, "download_all", download_all)
     _set_status(root, "COMPLETE", permanent_failures={"download": 1, "parse": 0, "total": 1})
     # By default a COMPLETE batch is not run again; the run says that a retry is possible.
     assert run_batch(root) == 0 and not calls
@@ -706,7 +715,8 @@ def test_batch_run_retry_failed_reopens_a_complete_batch(tmp_path: Path, monkeyp
 
     assert cli.main(["batch", "run", "--batch-root", str(root), "--retry-failed"]) == 0
     assert [name for name, _ in calls] == ["download", "parse", "export", "compact", "complete"]
-    assert calls[0][1] == calls[1][1] == {"resume": True, "retry_failed": True}
+    assert calls[0][1] == {"retry_failed": True}
+    assert calls[1][1] == {"resume": True, "retry_failed": True}
     # The batch is RETRYING from the first stage until complete marks it COMPLETE again.
     assert statuses == ["RETRYING"]
     out = capsys.readouterr().out
@@ -717,7 +727,7 @@ def test_batch_run_retry_failed_reopens_a_complete_batch(tmp_path: Path, monkeyp
     # with or without the flag, goes on retrying.
     calls.clear()
     assert run_batch(root) == 0
-    assert calls[0][1] == {"resume": True, "retry_failed": True} and statuses[-1] == "RETRYING"
+    assert calls[0][1] == {"retry_failed": True} and statuses[-1] == "RETRYING"
     assert "retry     PASS  RETRYING batch" in capsys.readouterr().out
 
     # Once the PAE step 4 has read the core outputs, a retry is refused before any stage.
@@ -770,13 +780,9 @@ def test_config_writers_hold_no_obsolete_keys_and_match_the_template(tmp_path: P
     download_config = yaml.safe_load((root / "config/step3_download.yaml").read_text())
     export_config = yaml.safe_load((root / "config/cif_only_export.yaml").read_text())
     assert "models_per_batch" not in parse_config["parallel"] and "benchmark" not in parse_config
-    for name, command in (("step3_parse.yaml", "step3_parse"), ("step3_download.yaml", "step3_download")):
-        production = yaml.safe_load((ROOT / "config/production" / name).read_text())
-        # The same keys and values as the batch configs, but for the input paths and the root.
-        written = download_config if command == "step3_download" else parse_config
-        assert {k: v for k, v in production.items() if k not in ("project_root", "inputs")} == {
-            k: v for k, v in written.items() if k not in ("project_root", "inputs")
-        }
+    # Only top-level keys that the download and the parse accept.
+    load_yaml_strict(root / "config/step3_parse.yaml", "step3_parse")
+    load_yaml_strict(root / "config/step3_download.yaml", "step3_download")
     assert "minimum_free_disk_gb" not in download_config
     assert download_config["resources"] == {
         "disk_bytes_per_model": DISK_BYTES_PER_MODEL,

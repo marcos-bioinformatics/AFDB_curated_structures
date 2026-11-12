@@ -23,7 +23,17 @@ from afdb.download import (
     retry_delay,
     stream_cif,
 )
-from test_download_rate_limit import CFG, CIF, MODELS, FakeClock, _path, _report, _state, _workspace
+from test_download_rate_limit import (
+    CFG,
+    CIF,
+    MODELS,
+    FakeClock,
+    _download,
+    _path,
+    _report,
+    _state,
+    _workspace,
+)
 
 CLIENT = httpx.AsyncClient  # before any test replaces it
 PEER_CLOSED = "peer closed connection without sending complete message body"
@@ -231,8 +241,9 @@ def test_api_fallback_errors_fail_the_model_not_the_run(tmp_path: Path, monkeypa
         "/api/prediction/P0": [httpx.ConnectError("refused")] * 9,
     }
     _serve(monkeypatch, _mock(script, log, clock))
-    # 1 of 2 models downloaded: FAIL_SYSTEMIC (exit 5), but with its report and both states.
-    assert cli.main(["step3", "download-cif", "--config", str(config)]) == 5
+    # 1 of 2 models downloaded: FAIL_SYSTEMIC, with its report and both states; the failure is
+    # that model's, which the batch keeps as an exclusion.
+    assert _download(config) == "1 downloaded, 1 permanent failures"
     failed = _state(config, MODELS[0])
     assert (failed["state"], failed["error_type"]) == (
         "PERMANENT_FAILURE",
@@ -241,7 +252,11 @@ def test_api_fallback_errors_fail_the_model_not_the_run(tmp_path: Path, monkeypa
     assert failed["api_attempts"] == "5"
     assert _state(config, MODELS[1])["state"] == "DOWNLOADED_UNPARSED"
     report = _report(config)
-    assert (report["downloaded_unparsed"], report["permanent_failures"]) == (1, 1)
+    assert (report["status"], report["downloaded_unparsed"], report["permanent_failures"]) == (
+        "FAIL_SYSTEMIC",
+        1,
+        1,
+    )
 
 
 def _edit(config: Path, change) -> None:
@@ -255,12 +270,13 @@ def test_a_downloaded_batch_runs_again_without_the_disk_of_its_files(
 ) -> None:
     log = []
     config = _workspace(tmp_path, monkeypatch, {}, log, clock)
-    argv = ["step3", "download-cif", "--config", str(config)]
-    assert cli.main(argv) == 0
+    assert _download(config) == "2 downloaded, 0 permanent failures"
     # The whole batch would now need far more disk than there is; nothing is left to download.
     _edit(config, lambda d: d["resources"].update(disk_bytes_per_model=10**15))
     sent = len(log)
-    assert cli.main(argv) == 0 and cli.main([*argv, "--retry-failed"]) == 0 and len(log) == sent
+    assert _download(config) == "2 downloaded, 0 permanent failures"
+    assert _download(config, retry_failed=True).startswith("2 downloaded, 0 permanent failures")
+    assert len(log) == sent
     gate = json.loads((config.parents[1] / "reports/step3b_input_gate.json").read_text())
     assert (gate["status"], gate["pending_models"], gate["disk_requirement"]["model_count"]) == ("PASS", 0, 0)
     preflight = json.loads((config.parents[1] / "reports/step3_download_preflight.json").read_text())
@@ -272,17 +288,14 @@ def test_insufficient_disk_blocks_the_run_and_says_so(tmp_path: Path, monkeypatc
     config = _workspace(tmp_path, monkeypatch, {}, log, clock)
     _edit(config, lambda d: d["resources"].update(disk_bytes_per_model=10**15))
     capsys.readouterr()
-    assert cli.main(["step3", "download-cif", "--config", str(config)]) == 3
-    err = capsys.readouterr().err
-    assert "download input gate failed (reports/step3b_input_gate.json): insufficient disk: " in err
-    assert "2 pending models x 1,000,000,000,000,000 bytes x 2" in err
-    assert log == []
-    # In a batch run, the download stage fails with that message and exit code 3.
+    # The download stage of the batch run fails with exit code 3, before any request.
     assert cli.main(["batch", "run", "--batch-root", str(config.parents[1])]) == 3
-    out = capsys.readouterr().out
-    assert (
-        "download  FAIL  PreflightBlocked: download input gate failed" in out and "insufficient disk" in out
-    )
+    captured = capsys.readouterr()
+    assert "download  FAIL  PreflightBlocked: download input gate failed" in captured.out
+    message = "download input gate failed (reports/step3b_input_gate.json): insufficient disk: "
+    assert f"afdb batch run: PreflightBlocked: {message}" in captured.err
+    assert "2 pending models x 1,000,000,000,000,000 bytes x 2" in captured.err
+    assert log == []
 
 
 def test_storage_shard_characters_must_be_two(tmp_path: Path, monkeypatch, clock, capsys) -> None:
@@ -290,6 +303,6 @@ def test_storage_shard_characters_must_be_two(tmp_path: Path, monkeypatch, clock
     config = _workspace(tmp_path, monkeypatch, {}, log, clock)
     _edit(config, lambda d: d["storage"].update(shard_characters=3))
     capsys.readouterr()
-    assert cli.main(["step3", "download-cif", "--config", str(config)]) == 2
+    assert cli.main(["batch", "run", "--batch-root", str(config.parents[1])]) == 2
     assert "storage.shard_characters must be 2" in capsys.readouterr().err
     assert log == [] and not (config.parents[1] / "data/parquet/step3_download_manifest.parquet").exists()

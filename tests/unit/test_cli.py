@@ -10,8 +10,7 @@ import pytest
 import yaml
 
 import afdb
-from afdb import cli
-from afdb.cli import CommandResult
+from afdb import batch, cli
 from afdb.config import ConfigurationError, IntegrityError, LockOccupied, PreflightBlocked, RuntimeFailure
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -53,22 +52,18 @@ def test_environment_pins_the_lower_bounds_of_pyproject() -> None:
         ["--help"],
         ["select", "--help"],
         ["members", "--help"],
-        ["step3", "--help"],
         ["step4", "--help"],
-        ["step3", "download-cif", "--help"],
-        ["step3", "parse-cif", "--help"],
         ["step4", "prepare-pae", "--help"],
         ["step4", "download-pae", "--help"],
         ["step4", "parse-pae", "--help"],
         ["universe", "--help"],
-        ["export", "--help"],
-        ["compact", "--help"],
         ["batch", "--help"],
         ["batch", "prepare", "--help"],
         ["batch", "run", "--help"],
         ["batch", "complete", "--help"],
         ["batch", "pae", "--help"],
         ["batch", "finalize", "--help"],
+        ["split", "--help"],
     ],
 )
 def test_help_tree(args: list[str]) -> None:
@@ -81,20 +76,19 @@ def test_help_tree(args: list[str]) -> None:
     "args",
     [
         ["unknown"],
-        ["step3", "unknown"],
-        ["step3", "parse-cif"],
-        ["step3", "parse-cif", "--config", "x", "--overwrite"],
+        # The stages of a batch run only through afdb batch run: no command of their own.
+        ["step3", "download-cif", "--config", "x"],
+        ["step3", "parse-cif", "--config", "x"],
+        ["export", "--selection", "x"],
+        ["compact", "--active-metadata", "a"],
         ["step4", "download-pae", "--config", "x", "--overwrite"],
         ["select", "--source-dir", "x", "--output-dir", "y"],
         ["batch"],
         ["batch", "run"],
         ["batch", "pae", "--yes"],
-        ["export", "--selection", "x"],
-        # Counts, shard sizes and threads must be positive integers.
+        # Counts and threads must be positive integers.
         ["batch", "prepare", "--universe", "u", "--batch-id", "b", "--rank-start", "1", "--count", "0"]
         + ["--workspace-root", "w"],
-        ["compact", "--active-metadata", "a", "--canonical-backbone-dir", "b", "--exclusions", "e"]
-        + ["--output-dir", "o", "--training-models-per-backbone-shard", "-1"],
         ["members", "--source-dir", "s", "--output-dir", "o", "--threads", "0"],
         ["universe", "--output-dir", "o", "--accessions", "a", "--source-commit", "c", "--threads", "x"],
     ],
@@ -122,45 +116,24 @@ def test_dry_run_is_read_only(tmp_path: Path) -> None:
     assert {p: (p.stat().st_size, p.stat().st_mtime_ns) for p in tmp_path.rglob("*")} == before
 
 
-@pytest.mark.parametrize(
-    ("error", "code"),
-    [
-        (ConfigurationError("bad"), 2),
-        (PreflightBlocked("missing"), 3),
-        (IntegrityError("bad identity"), 4),
-        (RuntimeFailure("boom"), 5),
-        (LockOccupied("busy"), 6),
-    ],
-)
-def test_normalized_exit_codes(monkeypatch, error, code) -> None:
-    monkeypatch.setattr(cli, "_dispatch", lambda _args: (_ for _ in ()).throw(error))
-    assert (
-        cli.main(
-            ["step3", "parse-cif", "--config", str(ROOT / "config/production/step3_parse.yaml"), "--dry-run"]
-        )
-        == code
-    )
+# The documented exit codes of a failure (afdb.config.exit_code); KeyError stands for an unexpected
+# exception type, which also gets a traceback.
+EXIT_CODES = [
+    (ConfigurationError("bad"), 2),
+    (PreflightBlocked("missing"), 3),
+    (IntegrityError("bad identity"), 4),
+    (RuntimeFailure("boom"), 5),
+    (LockOccupied("busy"), 6),
+    (FileNotFoundError("no input"), 3),
+    (FileExistsError("output exists"), 3),
+    (ValueError("bad value"), 2),
+    (RuntimeError("gate failed"), 5),
+    (KeyError("unexpected"), 5),
+]
 
 
-@pytest.mark.parametrize(
-    ("error", "code"),
-    [
-        (ConfigurationError("bad"), 2),
-        (PreflightBlocked("missing"), 3),
-        (IntegrityError("bad identity"), 4),
-        (RuntimeFailure("boom"), 5),
-        (LockOccupied("busy"), 6),
-        (FileNotFoundError("no input"), 3),
-        (FileExistsError("output exists"), 3),
-        (ValueError("bad value"), 2),
-        (RuntimeError("gate failed"), 5),
-        (KeyError("unexpected"), 5),
-        (KeyboardInterrupt(), 130),
-    ],
-)
+@pytest.mark.parametrize(("error", "code"), [*EXIT_CODES, (KeyboardInterrupt(), 130)])
 def test_production_commands_exit_with_the_documented_codes(monkeypatch, capsys, error, code) -> None:
-    from afdb import batch
-
     def fail(*args, **kwargs):
         raise error
 
@@ -173,21 +146,29 @@ def test_production_commands_exit_with_the_documented_codes(monkeypatch, capsys,
     assert ("Traceback" in err) is isinstance(error, KeyError)
 
 
-def test_dispatches_one_orchestrator(monkeypatch) -> None:
-    calls = []
-    from afdb.steps import step3_parse_cif
+@pytest.mark.parametrize(("error", "code"), EXIT_CODES)
+def test_a_failed_stage_of_batch_run_exits_with_the_documented_codes(
+    tmp_path: Path, monkeypatch, capsys, error, code
+) -> None:
+    root = tmp_path / "b000"
+    root.mkdir()
+    manifest = {"schema_version": batch.BATCH_MANIFEST_SCHEMA, "batch_id": "b000", "status": "PREPARED"}
+    (root / "batch_manifest.json").write_text(json.dumps(manifest))
 
-    result = CommandResult("step3 parse-cif", ROOT / "config/production/step3_parse.yaml", ROOT, True)
-    monkeypatch.setattr(
-        step3_parse_cif, "run", lambda *args, **kwargs: calls.append((args, kwargs)) or result
-    )
-    assert cli.main(["step3", "parse-cif", "--config", str(result.config), "--dry-run"]) == 0
-    assert len(calls) == 1 and calls[0][1] == {"dry_run": True, "resume": False, "retry_failed": False}
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(batch, "BATCH_STAGES", (("download", fail), ("parse", fail)))
+    assert cli.main(["batch", "run", "--batch-root", str(root)]) == code
+    captured = capsys.readouterr()
+    # stdout: the summary, one line per stage run; stderr: the one-line message of every command.
+    message = f"{type(error).__name__}: {error}"
+    assert captured.out == f"batch b000: FAIL (exit {code})\n  download  FAIL  {message}\n"
+    assert captured.err.endswith(f"afdb batch run: {message}\n")
+    assert ("Traceback" in captured.err) is isinstance(error, KeyError)
 
 
 def test_production_subcommand_routes_to_its_handler(monkeypatch, capsys) -> None:
-    from afdb import batch
-
     calls = []
     monkeypatch.setattr(
         batch, "complete_batch", lambda root, **kwargs: calls.append((root, kwargs)) or {"status": "COMPLETE"}

@@ -375,8 +375,8 @@ def preflight(summary: dict[str, Any], free_bytes: int, config: dict[str, Any]) 
     lines = [
         "# Step 3 download preflight",
         "",
-        "Written by `afdb step3 download-cif` once the manifest and the state are prepared, "
-        "before the download starts.",
+        "Written by the download stage of `afdb batch run` once the manifest and the state are "
+        "prepared, before the download starts.",
         "",
         f"- Total model IDs: {total:,}",
         f"- Pending: {summary['pending']:,}",
@@ -396,7 +396,7 @@ def preflight(summary: dict[str, Any], free_bytes: int, config: dict[str, Any]) 
         "",
         "## Monitor",
         "",
-        "From the project root:",
+        "From the batch root:",
         "",
         "```bash",
         f'sqlite3 {state} "SELECT state, COUNT(*) FROM downloads GROUP BY state ORDER BY state;"',
@@ -405,10 +405,9 @@ def preflight(summary: dict[str, Any], free_bytes: int, config: dict[str, Any]) 
         "",
         "## Stop and resume",
         "",
-        "Stop safely with `Ctrl+C`. Run the same `afdb step3 download-cif --config ...` command again (in a",
-        "production batch, `afdb batch run --batch-root ...`): the download resumes from its state and keeps",
-        "the completed files. `afdb step3 download-cif --retry-failed` (in a batch, `afdb batch run",
-        "--retry-failed`) also retries the recorded permanent failures.",
+        "Stop safely with `Ctrl+C`. Run the same `afdb batch run --batch-root ...` command again: the",
+        "download resumes from its state and keeps the completed files. `afdb batch run --retry-failed`",
+        "also retries the recorded permanent failures.",
     ]
     return result, "\n".join(lines) + "\n"
 

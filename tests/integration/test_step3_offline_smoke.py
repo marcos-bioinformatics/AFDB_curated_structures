@@ -1,3 +1,10 @@
+"""Offline smoke test of `afdb batch run` on seven synthetic models: the real downloader (its
+transport copies local files and every network call fails), parser, SQLite states, export,
+compaction and completion. Scenarios A-G: a clean run; a rerun and a retry that change nothing;
+a download and a parse interrupted and resumed; an identity mismatch caught before any write;
+lock contention; two batches with the same logical outputs.
+"""
+
 from __future__ import annotations
 
 import hashlib
@@ -18,8 +25,10 @@ import pyarrow.parquet as pq
 import pytest
 import yaml
 
-from afdb import cli, download, parse
-from afdb.download import LightCifChecker
+from afdb import batch, cli, download, parse
+from afdb.batch import prepare_batch
+from afdb.download import DOWNLOAD_REPORT, LightCifChecker
+from afdb.export import PROVENANCE_FILE
 from afdb.parse import parse_cif
 from afdb.state import run_lock
 from afdb.universe import (
@@ -32,7 +41,6 @@ from afdb.universe import (
 
 pytestmark = [pytest.mark.integration, pytest.mark.offline_smoke]
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
 # The evidence of the run (artifact tree, checksums, scenario summaries) goes to tmp_path, or to
 # the directory named by AFDB_SMOKE_EVIDENCE_DIR to keep it; never into the checkout.
 EVIDENCE_ENV = "AFDB_SMOKE_EVIDENCE_DIR"
@@ -89,6 +97,20 @@ def _cif_text(record: dict[str, Any]) -> str:
         "_ma_target_ref_db_details.seq_db_align_end",
         f"1 1 UNP {accession} 1 {length}",
         "#",
+        # The global pLDDT, which the published metadata carries (cif_qa_global_plddt).
+        "loop_",
+        "_ma_qa_metric.id",
+        "_ma_qa_metric.mode",
+        "_ma_qa_metric.name",
+        "_ma_qa_metric.type",
+        "1 global pLDDT pLDDT",
+        "#",
+        "loop_",
+        "_ma_qa_metric_global.metric_id",
+        "_ma_qa_metric_global.metric_value",
+        "_ma_qa_metric_global.model_id",
+        f"1 {sum(80 + residue % 20 for residue in range(1, length + 1)) / length:.2f} 1",
+        "#",
         "loop_",
         "_atom_site.group_PDB",
         "_atom_site.id",
@@ -140,51 +162,45 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _download_config() -> dict[str, Any]:
-    config = yaml.safe_load((PROJECT_ROOT / "config/production/step3_download.yaml").read_text())
-    config["project_root"] = "../.."
+def _edit(path: Path, change) -> None:
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    change(document)
+    path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+
+
+def _offline_download(config: dict[str, Any]) -> None:
     config["fixed_concurrency"] = 1
     config["resources"]["minimum_free_disk_gb"] = 0
     config["api_fallback"]["enabled"] = False
-    config["direct_download"]["minimum_response_bytes"] = 500
     config["direct_download"]["max_attempts"] = 1
-    return config
 
 
-def _parse_config() -> dict[str, Any]:
-    config = yaml.safe_load((PROJECT_ROOT / "config/production/step3_parse.yaml").read_text())
-    config["project_root"] = "../.."
-    config["parallel"]["default_max_workers_laptop"] = 1
-    config["parallel"]["models_per_output_shard"] = 1
-    config["parallel"]["max_tasks_per_child"] = 20
-    return config
+def _one_model_per_shard(config: dict[str, Any]) -> None:
+    config["parallel"].update(default_max_workers_laptop=1, models_per_output_shard=1, max_tasks_per_child=20)
 
 
-def _create_root(root: Path) -> tuple[Path, Path, dict[str, Any]]:
-    assert not root.exists()
-    (root / "src/afdb").mkdir(parents=True)
-    (root / "pyproject.toml").write_text('[project]\nname = "afdb"\nversion = "0.0.0"\n', encoding="utf-8")
+def _create_batch(base: Path) -> tuple[Path, dict[str, Any]]:
+    """A batch of the seven synthetic models prepared by afdb batch prepare (base/work/b000), and
+    their CIF files, which the local transport serves (base/synthetic_cif_source)."""
+    assert not base.exists()
+    base.mkdir(parents=True)
     models = pd.DataFrame(_records())
-    identity = universe_fingerprint(models.model_id)
-    model_path = root / "data/parquet/step2_member_models.parquet"
-    write_parquet_with_universe(models, model_path, identity)
-    member_path = root / "data/parquet/step2_members.parquet"
-    member_path.parent.mkdir(parents=True, exist_ok=True)
-    models[["model_id", "accession"]].to_parquet(member_path, index=False)
-    _write_json(
-        root / "data/manifests/step2_manifest.json",
-        {
-            "step": "step2",
-            "universe": identity,
-            "outputs": {
-                "model_level": str(model_path.relative_to(root)),
-                "member_level": str(member_path.relative_to(root)),
-            },
-        },
-    )
-    fixture_root = root / "synthetic_cif_source"
+    # The ranked universe of afdb universe: one Foldseek cluster per model.
+    models.assign(
+        global_rank=range(1, len(models) + 1),
+        rep_id=models.model_id,
+        entry_id=models.accession,
+        n_members=1,
+        rep_plddt=95.0,
+        avg_plddt=90.0,
+    ).to_parquet(base / "universe.parquet", index=False)
+    prepare_batch(base / "universe.parquet", "b000", 1, len(models), base / "work")
+    root = base / "work/b000"
+    _edit(root / "config/step3_download.yaml", _offline_download)
+    _edit(root / "config/step3_parse.yaml", _one_model_per_shard)
+    fixture_root = base / "synthetic_cif_source"
     fixture_root.mkdir()
-    qc = _parse_config()["qc"]
+    qc = yaml.safe_load((root / "config/step3_parse.yaml").read_text(encoding="utf-8"))["qc"]
     for record in _records():
         data = _cif_text(record).encode("utf-8")
         assert len(data) >= 500
@@ -195,12 +211,15 @@ def _create_root(root: Path) -> tuple[Path, Path, dict[str, Any]]:
         path.write_bytes(data)
         scalar, _ = parse_cif(path, record, qc)
         assert scalar["parse_status"] == "PARSED_OK"
-    download_config = root / "config/production/step3_download.yaml"
-    parse_config = root / "config/production/step3_parse.yaml"
-    download_config.parent.mkdir(parents=True)
-    download_config.write_text(yaml.safe_dump(_download_config(), sort_keys=False), encoding="utf-8")
-    parse_config.write_text(yaml.safe_dump(_parse_config(), sort_keys=False), encoding="utf-8")
-    return download_config, parse_config, identity
+    return root, universe_fingerprint(models.model_id)
+
+
+def _manifest(root: Path) -> dict[str, Any]:
+    return json.loads((root / "batch_manifest.json").read_text(encoding="utf-8"))
+
+
+def _batch_run(root: Path, *options: str) -> int:
+    return cli.main(["batch", "run", "--batch-root", str(root), *options])
 
 
 class OfflineGuard:
@@ -278,6 +297,9 @@ VOLATILE_PARQUET_COLUMNS = {
     "parse_elapsed_seconds",
     "parsed_at_utc",
     "started_at",
+    # The run provenance of final/provenance.parquet.
+    "cif_parse_elapsed_seconds",
+    "cif_parsed_at_utc",
 }
 VOLATILE_SQLITE_COLUMNS = {
     "completed_at",
@@ -331,16 +353,18 @@ def _identity_observation(
 
 def _identity_propagation_summary(root: Path, expected: dict[str, Any]) -> dict[str, Any]:
     # The fingerprint lives in Parquet metadata and JSON manifests; SQLite state carries none.
+    # Every model is active, so the active universe of the export is the batch universe too.
+    def json_universe(path: Path) -> dict[str, Any]:
+        return json.loads(path.read_text(encoding="utf-8"))["universe"]
+
     observations = []
     explicit = (
-        ("step2_parquet", root / "data/parquet/step2_member_models.parquet", read_universe),
+        ("batch_manifest", root / "batch_manifest.json", json_universe),
+        ("step2_parquet", root / "input/step2_member_models.parquet", read_universe),
         ("step3_download_parquet", root / "data/parquet/step3_download_manifest.parquet", read_universe),
-        (
-            "step3_download_json_manifest",
-            root / "data/manifests/step3_download_manifest.json",
-            lambda path: json.loads(path.read_text(encoding="utf-8"))["universe"],
-        ),
+        ("step3_download_json_manifest", root / "data/manifests/step3_download_manifest.json", json_universe),
         ("step3_parse_parquet", root / "data/parquet/step3c_model_metadata.parquet", read_universe),
+        ("active_metadata_parquet", root / "final/afdb_cif_only_model_metadata_full.parquet", read_universe),
     )
     explicit_paths = set()
     for artifact, path, reader in explicit:
@@ -443,6 +467,17 @@ def _raw_snapshot(root: Path) -> dict[str, dict[str, Any]]:
     }
 
 
+def _published_files(root: Path) -> dict[str, str]:
+    """sha256 of the files of final/ that two runs of the batch must write byte for byte: all but
+    the run provenance."""
+    final = root / "final"
+    return {
+        str(path.relative_to(final)): _sha256(path)
+        for path in sorted(final.rglob("*"))
+        if path.is_file() and path.name != PROVENANCE_FILE
+    }
+
+
 def _operational_snapshot(root: Path) -> dict[str, dict[str, Any]]:
     def is_step3_artifact(relative: Path) -> bool:
         value = relative.as_posix()
@@ -522,16 +557,21 @@ def _hold_lock(root: Path, ready, release) -> None:
         release.wait(20)
 
 
-def _run_clean(root: Path, monkeypatch) -> tuple[dict[str, Any], OfflineGuard, Path, Path]:
-    download_config, parse_config, identity = _create_root(root)
-    guard = OfflineGuard(root / "synthetic_cif_source")
+def _run_clean(base: Path, monkeypatch) -> tuple[Path, dict[str, Any], OfflineGuard]:
+    root, identity = _create_batch(base)
+    guard = OfflineGuard(base / "synthetic_cif_source")
     _install_offline_guard(monkeypatch, guard)
-    assert cli.main(["step3", "download-cif", "--config", str(download_config)]) == 0
-    assert cli.main(["step3", "parse-cif", "--config", str(parse_config)]) == 0
+    assert _batch_run(root) == 0
+    manifest = _manifest(root)
+    assert (manifest["status"], manifest["training_model_count"], manifest["excluded_count"]) == (
+        "COMPLETE",
+        7,
+        0,
+    )
     final_identity = read_universe(root / "data/parquet/step3c_model_metadata.parquet")
     assert_same_universe(identity, final_identity, "offline smoke Step 3C final output")
     assert len(guard.copies) == 7
-    return identity, guard, download_config, parse_config
+    return root, identity, guard
 
 
 def _write_evidence(
@@ -590,33 +630,47 @@ def _write_evidence(
     )
 
 
-def test_step3_unified_offline_smoke_matrix(tmp_path: Path, monkeypatch) -> None:
+def test_batch_run_offline_smoke_matrix(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("PYTHONWARNINGS", "ignore:resource_tracker:UserWarning")
     context = multiprocessing.get_context("fork")
     matrix: dict[str, Any] = {}
     all_guards: list[OfflineGuard] = []
 
-    # A. Real unified CLI, SQLite, Parquet, Gemmi and CIF parser.
-    root_a = tmp_path / "run_a"
-    identity, guard_a, download_a, parse_a = _run_clean(root_a, monkeypatch)
+    # A. afdb batch run end to end: real downloader state, Parquet, Gemmi and CIF parser, export,
+    # compaction and completion.
+    root_a, identity, guard_a = _run_clean(tmp_path / "run_a", monkeypatch)
     all_guards.append(guard_a)
     prepared = read_universe(root_a / "data/parquet/step3_download_manifest.parquet")
     parsed = pd.read_parquet(root_a / "data/parquet/step3c_model_metadata.parquet")
     assert len(parsed) == parsed.model_id.nunique() == 7
     assert prepared == identity
     identity_propagation = _identity_propagation_summary(root_a, identity)
-    assert len(identity_propagation["artifacts_checked"]) >= 5
-    matrix["A_clean_end_to_end"] = {"status": "PASS", "downloaded": 7, "parsed": 7}
+    assert len(identity_propagation["artifacts_checked"]) >= 7
+    matrix["A_clean_end_to_end"] = {"status": "PASS", "downloaded": 7, "parsed": 7, "active": 7}
 
-    # B. Resume is idempotent and reuses every terminal download/parse record.
+    # B. A rerun changes nothing: a COMPLETE batch is not run again, and a retry without failures
+    # reuses every terminal download and parse record and writes the same outputs.
     raw_before = _raw_snapshot(root_a)
     parquet_before = _logical_parquet_summary(root_a)
+    published_before = _published_files(root_a)
     copies_before = len(guard_a.copies)
-    assert cli.main(["step3", "download-cif", "--config", str(download_a), "--resume"]) == 0
-    assert cli.main(["step3", "parse-cif", "--config", str(parse_a), "--resume"]) == 0
+    assert _batch_run(root_a) == 0
+    assert _batch_run(root_a, "--retry-failed") == 0
+    assert _manifest(root_a)["status"] == "COMPLETE"
     assert len(guard_a.copies) == copies_before
     assert _raw_snapshot(root_a) == raw_before
     assert _logical_parquet_summary(root_a) == parquet_before
+    assert _published_files(root_a) == published_before
+    retried = json.loads((root_a / DOWNLOAD_REPORT).read_text(encoding="utf-8"))["runs"][-1]
+    assert (
+        retried["retry_failed"],
+        retried["metrics"]["attempted"],
+        retried["metrics"]["resume_skipped"],
+    ) == (
+        True,
+        0,
+        7,
+    )
     assert (
         _state_count(root_a / "state/step3b/full_download_state.sqlite", "downloads", "DOWNLOADED_UNPARSED")
         == 7
@@ -629,37 +683,41 @@ def test_step3_unified_offline_smoke_matrix(tmp_path: Path, monkeypatch) -> None
         "reused_parses": 7,
     }
 
-    # C. Deterministic interruption after exactly three completed local copies.
-    root_c = tmp_path / "run_c"
-    download_c, _, _ = _create_root(root_c)
-    guard_c = OfflineGuard(root_c / "synthetic_cif_source")
+    # C. The download is interrupted after exactly three completed local copies; the same
+    # command resumes it and completes the batch.
+    base_c = tmp_path / "run_c"
+    root_c, _ = _create_batch(base_c)
+    guard_c = OfflineGuard(base_c / "synthetic_cif_source")
     guard_c.interrupt_after = 3
     _install_offline_guard(monkeypatch, guard_c)
     all_guards.append(guard_c)
     download_state = root_c / "state/step3b/full_download_state.sqlite"
-    assert cli.main(["step3", "download-cif", "--config", str(download_c)]) == 130
+    assert _batch_run(root_c) == 130
     assert _state_count(download_state, "downloads", "DOWNLOADED_UNPARSED") == 3
-    assert len(_raw_snapshot(root_c)) == 3
     first_three = _raw_snapshot(root_c)
     assert len(first_three) == 3 and _lock_is_available(root_c)
+    assert _manifest(root_c)["status"] == "PREPARED"
     copies_at_interrupt = len(guard_c.copies)
     guard_c.interrupt_after = None
-    assert cli.main(["step3", "download-cif", "--config", str(download_c), "--resume"]) == 0
+    assert _batch_run(root_c) == 0
     assert len(guard_c.copies) - copies_at_interrupt == 4 and len(_raw_snapshot(root_c)) == 7
     assert all(_raw_snapshot(root_c)[name] == value for name, value in first_three.items())
+    assert _manifest(root_c)["status"] == "COMPLETE"
     matrix["C_download_interrupt_resume"] = {
         "status": "PASS",
         "completed_before_interrupt": 3,
         "reused_after_resume": 3,
     }
 
-    # D. Real parser workers are interrupted with SIGINT after committed SQLite progress.
-    root_d = tmp_path / "run_d"
-    download_d, parse_d, _ = _create_root(root_d)
-    guard_d = OfflineGuard(root_d / "synthetic_cif_source")
+    # D. The parser workers of a batch run are interrupted with SIGINT after committed SQLite
+    # progress; the same command resumes the parse and completes the batch.
+    base_d = tmp_path / "run_d"
+    root_d, _ = _create_batch(base_d)
+    guard_d = OfflineGuard(base_d / "synthetic_cif_source")
     _install_offline_guard(monkeypatch, guard_d)
     all_guards.append(guard_d)
-    assert cli.main(["step3", "download-cif", "--config", str(download_d)]) == 0
+    # The download stage alone first, so that the run below spends its time in the parse.
+    assert batch._download(root_d, _manifest(root_d)) == "7 downloaded, 0 permanent failures"
     original_parse_cif = parse.parse_cif
 
     def slow_real_parse(*args, **kwargs):
@@ -669,7 +727,7 @@ def test_step3_unified_offline_smoke_matrix(tmp_path: Path, monkeypatch) -> None
     monkeypatch.setattr(parse, "parse_cif", slow_real_parse)
     parse_process = context.Process(
         target=_cli_process,
-        args=(["step3", "parse-cif", "--config", str(parse_d)],),
+        args=(["batch", "run", "--batch-root", str(root_d)],),
         kwargs={"new_session": True},
     )
     parse_process.start()
@@ -708,6 +766,7 @@ def test_step3_unified_offline_smoke_matrix(tmp_path: Path, monkeypatch) -> None
         connection.close()
     terminal_after_interrupt = len(confirmed_rows)
     assert committed_before_interrupt <= terminal_after_interrupt < 7
+    assert _manifest(root_d)["status"] == "PREPARED"
     prior_shards = {
         str(path.relative_to(root_d)): {
             "sha256": _sha256(path),
@@ -717,8 +776,9 @@ def test_step3_unified_offline_smoke_matrix(tmp_path: Path, monkeypatch) -> None
     }
     assert len(prior_shards) == terminal_after_interrupt * 2
     monkeypatch.setattr(parse, "parse_cif", original_parse_cif)
-    assert cli.main(["step3", "parse-cif", "--config", str(parse_d), "--resume"]) == 0
+    assert _batch_run(root_d) == 0
     assert _state_count(parse_state, "parses", "OUTPUT_WRITTEN") == 7
+    assert _manifest(root_d)["status"] == "COMPLETE"
     assert all(not psutil.pid_exists(pid) for pid in interrupted_worker_pids)
     for relative, value in prior_shards.items():
         path = root_d / relative
@@ -730,29 +790,31 @@ def test_step3_unified_offline_smoke_matrix(tmp_path: Path, monkeypatch) -> None
         "reused_after_resume": terminal_after_interrupt,
     }
 
-    # E. Same IDs but changed record metadata fails before operational mutation.
+    # E. Same IDs but changed record metadata: the parse stage fails before any operational
+    # write.
     operational_before = _operational_snapshot(root_a)
     changed_models = pd.DataFrame(_records())
     changed_models.loc[0, "model_version"] = "2"
     changed_identity = universe_fingerprint(changed_models.model_id)
     assert changed_identity == identity
     write_parquet_with_universe(
-        changed_models, root_a / "data/parquet/step2_member_models.parquet", changed_identity
+        changed_models, root_a / "input/step2_member_models.parquet", changed_identity
     )
-    mismatch_exit = cli.main(["step3", "parse-cif", "--config", str(parse_a), "--resume"])
-    assert mismatch_exit != 0
+    with pytest.raises(RuntimeError, match="canonical record mismatch for model_version") as mismatch_error:
+        batch._parse(root_a, _manifest(root_a))
     assert _operational_snapshot(root_a) == operational_before
     matrix["E_identity_mismatch"] = {
         "status": "PASS",
-        "exit_code": mismatch_exit,
+        "error": f"{mismatch_error.type.__name__}: {mismatch_error.value}",
         "universe_equal": True,
         "records_equal": False,
     }
 
-    # F. A separate process owns the real lock; the real CLI fails before preflight.
-    root_f = tmp_path / "run_f"
-    download_f, _, _ = _create_root(root_f)
-    guard_f = OfflineGuard(root_f / "synthetic_cif_source")
+    # F. A separate process owns the real lock; the batch run fails at its download stage before
+    # any write, with the lock exit code.
+    base_f = tmp_path / "run_f"
+    root_f, _ = _create_batch(base_f)
+    guard_f = OfflineGuard(base_f / "synthetic_cif_source")
     _install_offline_guard(monkeypatch, guard_f)
     all_guards.append(guard_f)
     ready, release = context.Event(), context.Event()
@@ -760,18 +822,18 @@ def test_step3_unified_offline_smoke_matrix(tmp_path: Path, monkeypatch) -> None
     lock_process.start()
     assert ready.wait(10)
     before_contention = _operational_snapshot(root_f)
-    contention_exit = cli.main(["step3", "download-cif", "--config", str(download_f)])
+    contention_exit = _batch_run(root_f)
     assert contention_exit == 6 and _operational_snapshot(root_f) == before_contention
     release.set()
     lock_process.join(10)
     assert not lock_process.is_alive() and _lock_is_available(root_f)
-    assert cli.main(["step3", "download-cif", "--config", str(download_f)]) == 0
+    assert _batch_run(root_f) == 0
     matrix["F_integrated_contention"] = {"status": "PASS", "contender_exit": 6, "post_release_exit": 0}
 
-    # G. Two clean roots produce equivalent normalized logical state.
-    root_g1, root_g2 = tmp_path / "run_g1", tmp_path / "run_g2"
-    identity_g1, guard_g1, _, _ = _run_clean(root_g1, monkeypatch)
-    identity_g2, guard_g2, _, _ = _run_clean(root_g2, monkeypatch)
+    # G. Two clean batches produce equivalent normalized logical state and the same published
+    # files.
+    root_g1, identity_g1, guard_g1 = _run_clean(tmp_path / "run_g1", monkeypatch)
+    root_g2, identity_g2, guard_g2 = _run_clean(tmp_path / "run_g2", monkeypatch)
     all_guards.extend((guard_g1, guard_g2))
     raw_g1 = {name: value["sha256"] for name, value in _raw_snapshot(root_g1).items()}
     raw_g2 = {name: value["sha256"] for name, value in _raw_snapshot(root_g2).items()}
@@ -779,12 +841,14 @@ def test_step3_unified_offline_smoke_matrix(tmp_path: Path, monkeypatch) -> None
     sqlite_g1, sqlite_g2 = _logical_sqlite_summary(root_g1), _logical_sqlite_summary(root_g2)
     assert identity_g1 == identity_g2 and raw_g1 == raw_g2
     assert parquet_g1 == parquet_g2 and sqlite_g1 == sqlite_g2
+    assert _published_files(root_g1) == _published_files(root_g2)
     matrix["G_cross_root_reproducibility"] = {
         "status": "PASS",
         "roots_compared": 2,
         "volatile_parquet_columns": sorted(VOLATILE_PARQUET_COLUMNS),
         "volatile_sqlite_columns": sorted(VOLATILE_SQLITE_COLUMNS),
         "absolute_paths": "replaced with <ROOT>",
+        "published_files": "byte-identical, except final/provenance.parquet",
     }
 
     assert all(not guard.network_attempts for guard in all_guards)
@@ -801,7 +865,7 @@ def test_step3_unified_offline_smoke_matrix(tmp_path: Path, monkeypatch) -> None
             "reused": 3,
         },
         "parse": {
-            "mechanism": "SIGINT to isolated real CLI process group, "
+            "mechanism": "SIGINT to the process group of an isolated afdb batch run, "
             "followed by SIGTERM to stop executor cleanup",
             "committed": terminal_after_interrupt,
             "reused": terminal_after_interrupt,

@@ -40,6 +40,24 @@ class LockOccupied(AfdbError):
     exit_code = 6
 
 
+# Exit codes of the exceptions that are not AfdbError (which carry their own): a missing input or
+# an output that would be overwritten blocks the command (3), an invalid argument value is a
+# usage error (2), any other failure is a runtime failure (5).
+EXCEPTION_EXIT_CODES = (
+    ((FileNotFoundError, FileExistsError), PreflightBlocked.exit_code),
+    ((ValueError,), ConfigurationError.exit_code),
+    ((RuntimeError,), RuntimeFailure.exit_code),
+)
+
+
+def exit_code(exc: Exception) -> int | None:
+    """The documented exit code of a failed command; None for an unexpected exception type, which
+    exits with 5 and a traceback."""
+    if isinstance(exc, AfdbError):
+        return exc.exit_code
+    return next((code for types, code in EXCEPTION_EXIT_CODES if isinstance(exc, types)), None)
+
+
 def is_workspace(path: Path) -> bool:
     """path is a marked workspace (a batch root): its .afdb-workspace.json holds the schema."""
     workspace_marker = path / ".afdb-workspace.json"

@@ -20,13 +20,15 @@ import yaml
 
 from . import USER_AGENT
 from .config import (
-    AfdbError,
     ConfigurationError,
     IntegrityError,
     PreflightBlocked,
     RuntimeFailure,
     StrictSafeLoader,
+    config_path,
+    exit_code,
     load_yaml_strict,
+    nested,
     resolve_project_path,
     sha256_file,
     write_json,
@@ -40,6 +42,7 @@ from .export import (
     compact_training_backbones,
     export_cif_only,
 )
+from .state import run_lock
 from .universe import (
     MODEL_RECORD_FIELDS,
     UNIVERSE_KEY,
@@ -653,7 +656,21 @@ def finalize_dataset(
 
 
 # Run: download (resume) -> parse -> export -> compact -> complete; every stage resumes. Each
-# stage gets the options of run_batch and names those it reads.
+# stage gets the options of run_batch and names those it reads. `afdb batch run` is the only way
+# to run them (the complete stage also alone, `afdb batch complete`).
+def _stage_config(
+    batch_root: Path, manifest: Mapping[str, Any], name: str, kind: str, inputs: tuple[str, ...]
+) -> dict[str, Any]:
+    """The config of the download or the parse (batch_manifest.json paths[name]), checked against
+    the keys of its kind; a missing upstream input blocks the stage (exit 3)."""
+    config = load_yaml_strict(batch_root / manifest["paths"][name], kind)
+    paths = [config_path(config, batch_root, key) for key in inputs]
+    missing = [_relative(path, batch_root) for path in paths if not path.exists()]
+    if missing:
+        raise PreflightBlocked("missing upstream inputs: " + ", ".join(missing))
+    return config
+
+
 def _cif_only_config(batch_root: Path, manifest: Mapping[str, Any]) -> dict[str, Any]:
     path = batch_root / manifest["paths"]["cif_only_config"]
     config = yaml.load(path.read_text(encoding="utf-8"), Loader=StrictSafeLoader)
@@ -689,28 +706,33 @@ def _reopen(batch_root: Path, manifest: Mapping[str, Any], **_: bool) -> str:
 
 
 def _download(batch_root: Path, manifest: Mapping[str, Any], *, retry_failed: bool = False, **_: bool) -> str:
-    from .download import DOWNLOAD_REPORT
-    from .steps import step3_download_cif
+    from .download import DOWNLOAD_REPORT, download_all, prepare
 
-    config = batch_root / manifest["paths"]["download_config"]
-    report = batch_root / DOWNLOAD_REPORT
-    before = report.stat().st_mtime_ns if report.is_file() else None
-    try:
-        # retry_failed puts the recorded permanent failures back to pending first.
-        step3_download_cif.run(config, resume=True, retry_failed=retry_failed)
-    except RuntimeFailure:
-        # Below 98% success the downloader reports FAIL_SYSTEMIC even when every other
-        # model is a permanent failure; with continue_on_permanent_failure those models
-        # become export exclusions instead.
-        fresh = report.is_file() and report.stat().st_mtime_ns != before
-        result = json.loads(report.read_text(encoding="utf-8")) if fresh else {}
-        if not (
-            load_yaml_strict(config, "step3_download").get("continue_on_permanent_failure") is True
-            and result.get("status") == "FAIL_SYSTEMIC"
-            and result["downloaded_unparsed"] + result["permanent_failures"] == result["scope_models"]
-        ):
-            raise
-    result = json.loads(report.read_text(encoding="utf-8"))
+    # The batch lock (.afdb-step3.lock) is held from the config check to the end of the download.
+    with run_lock(batch_root, "download") as process_lock:
+        config = _stage_config(
+            batch_root,
+            manifest,
+            "download_config",
+            "step3_download",
+            ("inputs.model_level", "inputs.member_level", "inputs.step2_manifest"),
+        )
+        # The download always resumes from its state; retry_failed puts the recorded permanent
+        # failures back to pending first.
+        prepare(batch_root, config, process_lock)
+        code = download_all(batch_root, config, process_lock, retry_failed=retry_failed)
+    result = json.loads((batch_root / DOWNLOAD_REPORT).read_text(encoding="utf-8"))
+    # Below 98% success the downloader reports FAIL_SYSTEMIC (code 2) even when every other model
+    # is a permanent failure; with continue_on_permanent_failure those models become export
+    # exclusions instead.
+    if code and not (
+        config.get("continue_on_permanent_failure") is True
+        and result["downloaded_unparsed"] + result["permanent_failures"] == result["scope_models"]
+    ):
+        raise RuntimeFailure(
+            f"the download reported {result['status']}: {result['downloaded_unparsed']} of "
+            f"{result['scope_models']} models downloaded ({DOWNLOAD_REPORT})"
+        )
     line = f"{result['downloaded_unparsed']} downloaded, {result['permanent_failures']} permanent failures"
     if retry_failed:
         line += (
@@ -720,12 +742,37 @@ def _download(batch_root: Path, manifest: Mapping[str, Any], *, retry_failed: bo
 
 
 def _parse(batch_root: Path, manifest: Mapping[str, Any], *, retry_failed: bool = False, **_: bool) -> str:
-    from .steps import step3_parse_cif
+    from . import parse
 
-    # resume skips the parsed models; retry_failed also parses the failed ones again.
-    step3_parse_cif.run(
-        batch_root / manifest["paths"]["parse_config"], resume=True, retry_failed=retry_failed
-    )
+    with run_lock(batch_root, "parse") as process_lock:
+        config = _stage_config(
+            batch_root,
+            manifest,
+            "parse_config",
+            "step3_parse",
+            (
+                "inputs.model_level",
+                "inputs.full_download_manifest",
+                "inputs.full_download_state",
+                "inputs.cif_raw_root",
+            ),
+        )
+        # One worker task parses and writes one canonical shard of models_per_output_shard models.
+        workers, models_per_shard = (
+            int(nested(config, f"parallel.{key}"))
+            for key in ("default_max_workers_laptop", "models_per_output_shard")
+        )
+        # resume skips the parsed models, failures included; retry_failed also parses the failed
+        # ones again.
+        parse.parse_all(
+            batch_root,
+            config,
+            process_lock,
+            workers,
+            models_per_shard,
+            resume=True,
+            retry_failed=retry_failed,
+        )
     summary = json.loads((batch_root / "reports/step3c_full_parse_summary.json").read_text(encoding="utf-8"))
     counts = ", ".join(f"{count} {status}" for status, count in sorted(summary["status_counts"].items()))
     # Models without DSSP stay in the batch; the count is only reported.
@@ -839,7 +886,9 @@ def run_batch(
     batch_root: Path, *, retry_failed: bool = False, accept_transient_failures: bool = False
 ) -> int:
     """Download, parse, export, compact and complete a batch; a COMPLETE batch is left as it is.
-    stdout gets the summary, one line per stage; the stages' own output goes to stderr.
+    stdout gets the summary, one line per stage; the stages' own output goes to stderr, and so
+    does the one-line message of a failure. Every stage resumes: after an interruption or a
+    failure, the same call continues where the batch stopped.
 
     retry_failed (afdb batch run --retry-failed) first attempts the recorded permanent download
     and parse failures again, in a COMPLETE batch too: it is RETRYING until the complete stage
@@ -870,9 +919,13 @@ def run_batch(
                 result = stage(batch_root, manifest, **options)
             lines.append(f"  {name:<9} PASS  {result}")
         except Exception as exc:
-            if not isinstance(exc, AfdbError):
+            # The exit codes and the one-line message on stderr of every afdb command
+            # (afdb.cli.run_handler); a traceback only for an unexpected exception type.
+            code = exit_code(exc)
+            if code is None:
                 traceback.print_exc()
-            code = exc.exit_code if isinstance(exc, AfdbError) else 5
+                code = RuntimeFailure.exit_code
+            print(f"afdb batch run: {type(exc).__name__}: {exc}", file=sys.stderr)
             lines.append(f"  {name:<9} FAIL  {type(exc).__name__}: {exc}")
             break
     status = f"FAIL (exit {code})" if code else "COMPLETE" if stages else "already COMPLETE"

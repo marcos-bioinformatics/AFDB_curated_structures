@@ -7,6 +7,7 @@ config sets the intrachain break ranges. The real models are the AFDB v6 fixture
 from __future__ import annotations
 
 import concurrent.futures
+import json
 from pathlib import Path
 
 import pandas as pd
@@ -14,7 +15,7 @@ import pyarrow as pa
 import pytest
 import yaml
 
-from afdb import cli, parse
+from afdb import batch, parse
 from afdb.batch import prepare_batch
 from afdb.config import ConfigurationError
 from afdb.parse import atomic_parquet, parse_cif, qc_settings, scan_backbone_shards, validate_backbone
@@ -23,8 +24,8 @@ from afdb.versions import BACKBONE_SCHEMA_VERSION
 DATA = Path(__file__).resolve().parents[1] / "data"
 # model_id -> length (= model_end, all start at 1).
 REAL = {"AF-A0A6S6UDU5-F1": 41, "AF-A0A955ITB9-F1": 49, "AF-K5DDD0-F1": 45}
-PRODUCTION = Path(__file__).resolve().parents[2] / "config/production/step3_parse.yaml"
-PRODUCTION_QC = yaml.safe_load(PRODUCTION.read_text())["qc"]
+# The qc block of the parse config that afdb batch prepare writes.
+PRODUCTION_QC = batch._parse_config()["qc"]
 
 
 def _record(model_id: str) -> dict:
@@ -204,7 +205,7 @@ def test_ctrl_c_cancels_the_queued_shards(tmp_path: Path, monkeypatch) -> None:
     assert [future.cancelled() for future in pool.futures] == [False, True, True]
 
 
-def test_the_parse_dry_run_checks_the_qc_ranges(tmp_path: Path, capsys) -> None:
+def test_the_parse_checks_the_qc_ranges_before_writing(tmp_path: Path) -> None:
     pd.DataFrame(
         {
             "global_rank": [1],
@@ -224,10 +225,10 @@ def test_the_parse_dry_run_checks_the_qc_ranges(tmp_path: Path, capsys) -> None:
         (root / path).parent.mkdir(parents=True, exist_ok=True)
         (root / path).touch()
     (root / "data/raw/afdb_cif/cif_raw").mkdir(parents=True)
-    assert cli.main(["step3", "parse-cif", "--config", str(config), "--dry-run"]) == 0
-    capsys.readouterr()
-    # The dry run checks the qc ranges.
+    # The parse stage checks the qc ranges first: a configuration error (exit 2), nothing written.
     document["qc"]["ca_ca_min_warning"] = 5.0
     config.write_text(yaml.safe_dump(document, sort_keys=False))
-    assert cli.main(["step3", "parse-cif", "--config", str(config), "--dry-run"]) == 2
-    assert "qc.ca_ca_min_warning (5.0) must be below qc.ca_ca_max_warning (4.5)" in capsys.readouterr().err
+    manifest = json.loads((root / "batch_manifest.json").read_text())
+    with pytest.raises(ConfigurationError, match=r"qc.ca_ca_min_warning \(5.0\) must be below qc.ca_ca_max"):
+        batch._parse(root, manifest)
+    assert not (root / "state/step3c").exists() and not (root / "reports").exists()

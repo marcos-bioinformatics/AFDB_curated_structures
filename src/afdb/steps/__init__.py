@@ -1,1 +1,1 @@
-"""The runners of afdb step3 and afdb step4: one module per step command."""
+"""The runner of afdb step4 (step4_pae); the stages of a batch run in afdb.batch."""

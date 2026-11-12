@@ -27,10 +27,10 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
   "Topic :: Scientific/Engineering :: Bio-Informatics",
 ]
-# External requirement, not a Python package: DSSP >= 4 (the mkdssp executable), run by
-# afdb step3 parse-cif for the secondary structure metadata. Install it with environment.yml
-# (conda-forge dssp) or the system package (apt install dssp); dssp.enabled: false in the
-# parse config parses without it.
+# External requirement, not a Python package: DSSP >= 4 (the mkdssp executable), run by the
+# parse stage of afdb batch run for the secondary structure metadata. Install it with
+# environment.yml (conda-forge dssp) or the system package (apt install dssp); dssp.enabled: false
+# in the parse config parses without it.
 # Compatible ranges: each lower bound is the version the test suite was validated with (the exact
 # versions are pinned in environment.yml); an upper bound only where the next major version has
 # documented breaking changes (numpy 2, pandas 3).
@@ -69,7 +69,7 @@ afdb = "afdb.cli:main"
 [tool.pytest.ini_options]
 markers = [
   "integration: integration tests across multiple AFDB components",
-  "offline_smoke: offline Step 3 smoke tests with synthetic local transport",
+  "offline_smoke: offline smoke test of afdb batch run with a synthetic local transport",
 ]
 
 [tool.ruff]

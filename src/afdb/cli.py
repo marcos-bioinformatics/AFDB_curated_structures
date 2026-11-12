@@ -9,17 +9,17 @@ from pathlib import Path
 from typing import Any
 
 from .config import (
-    AfdbError,
-    ConfigurationError,
     PreflightBlocked,
     RuntimeFailure,
     config_path,
+    exit_code,
     find_project_root,
-    is_workspace,
     load_yaml_strict,
 )
 
 
+# The result and the config preflight of the afdb step4 commands (afdb.steps.step4_pae), which
+# print the result as a JSON summary (_dispatch, _summary, _step4); no other command uses them.
 @dataclass
 class CommandResult:
     command: str
@@ -66,17 +66,6 @@ def read_and_preflight(
     return cfg, result
 
 
-def finish_internal(result: CommandResult, return_code: int) -> CommandResult:
-    if return_code != 0:
-        raise RuntimeFailure(f"the internal runner exited with code {return_code}")
-    return result
-
-
-# The step3 commands take the run lock (.afdb-step3.lock) in a dry run too, which writes its owner.
-STEP3_DRY_RUN = (
-    "validate the config, its inputs and the run lock without downloading, parsing or writing "
-    "outputs; only the lock file .afdb-step3.lock records its owner"
-)
 STEP4_DRY_RUN = "validate the config and its inputs without writing or using the network"
 RESUME = "resume from the validated state"
 
@@ -86,15 +75,15 @@ def _leaf(
     name: str,
     help_text: str,
     *,
-    dry_run: str = STEP4_DRY_RUN,
     resume: str | None = None,
     retry: bool = False,
     overwrite: bool = False,
 ):
-    """A step3/step4 command; resume is the help of its --resume (None: no --resume)."""
+    """A step4 command; resume is the help of its --resume (None: no --resume)."""
     parser = parent.add_parser(name, help=help_text, description=help_text)
+    parser.set_defaults(handler=_step4)
     parser.add_argument("--config", required=True, help="configuration YAML")
-    parser.add_argument("--dry-run", action="store_true", help=dry_run)
+    parser.add_argument("--dry-run", action="store_true", help=STEP4_DRY_RUN)
     if resume:
         parser.add_argument("--resume", action="store_true", help=resume)
     if retry:
@@ -227,73 +216,12 @@ def build_parser() -> argparse.ArgumentParser:
         heavy.add_argument(
             "--threads", type=_positive_int, default=8, help="DuckDB threads (default %(default)s)"
         )
-    step3 = steps.add_parser("step3", help="CIF download and parsing")
-    s3 = step3.add_subparsers(dest="command", required=True)
-    _leaf(
-        s3,
-        "download-cif",
-        "Prepare and download the CIF files",
-        dry_run=STEP3_DRY_RUN,
-        resume="no effect, kept for symmetry with parse-cif: the download always resumes from its state",
-        retry=True,
-    )
-    _leaf(
-        s3, "parse-cif", "Parse the downloaded mmCIF files", dry_run=STEP3_DRY_RUN, resume=RESUME, retry=True
-    )
     step4 = steps.add_parser("step4", help="PAE preparation, download and parsing")
     s4 = step4.add_subparsers(dest="command", required=True)
     _leaf(s4, "prepare-pae", "Build the PAE eligibility and manifest", overwrite=True)
     _leaf(s4, "download-pae", "Download and validate the PAE files", resume=RESUME, retry=True)
     _leaf(
         s4, "parse-pae", "Parse the PAE files and join them with the CIF metadata", resume=RESUME, retry=True
-    )
-    export = _command(
-        steps,
-        "export",
-        "Export the CIF-only metadata and the Step 3C exclusions",
-        _export,
-        ("--selection", "batch_selection.parquet of the batch"),
-        ("--model-metadata", "Step 3 model metadata (data/parquet/step3c_model_metadata.parquet)"),
-        ("--backbone-dir", "Step 3 canonical backbone shards (data/parquet/step3c/backbone_shards)"),
-        ("--output-dir", "output directory (final/ in a batch)"),
-    )
-    export.add_argument(
-        "--batch-root",
-        type=Path,
-        help="batch whose download and parse states (state/step3b/full_download_state.sqlite, "
-        "state/step3c/parse_state.sqlite) give the exact exclusion reasons; by default the marked "
-        "workspace (.afdb-workspace.json) that holds --model-metadata, if any",
-    )
-    export.add_argument("--download-state", type=Path, help="download state (overrides --batch-root)")
-    export.add_argument("--parse-state", type=Path, help="parse state (overrides --batch-root)")
-    # The default is that of afdb.export (DEFAULT_MIN_MODEL_PLDDT).
-    export.add_argument(
-        "--min-model-plddt",
-        type=_plddt_threshold,
-        default=70.0,
-        metavar="X",
-        help="training policy: PARSED_OK models with a mean pLDDT (cif_plddt_mean) "
-        "below X are excluded from training (exclusion_stage training_policy, "
-        "LOW_MODEL_PLDDT); default %(default)g",
-    )
-    compact = _command(
-        steps,
-        "compact",
-        "Compact the canonical backbones into training shards",
-        _compact,
-        ("--active-metadata", "active metadata of afdb export (afdb_cif_only_model_metadata_full.parquet)"),
-        (
-            "--canonical-backbone-dir",
-            "Step 3 canonical backbone shards (data/parquet/step3c/backbone_shards)",
-        ),
-        ("--exclusions", "exclusions of afdb export (cif_only_exclusions.parquet)"),
-        ("--output-dir", "output directory (final/ in a batch)"),
-    )
-    compact.add_argument(
-        "--training-models-per-backbone-shard",
-        type=_positive_int,
-        default=5_000,
-        help="models per training shard, in global_rank order (default %(default)s)",
     )
     batch = steps.add_parser("batch", help="production batches")
     b = batch.add_subparsers(dest="command", required=True)
@@ -343,6 +271,10 @@ def build_parser() -> argparse.ArgumentParser:
         "were not accepted (completed by an earlier version)",
     )
     batch_run.epilog = (
+        "The stages run in order and each resumes from its state: after an interruption (Ctrl+C, "
+        "exit 130) or a failure, the same command continues where the batch stopped. Each stage "
+        "reads its config in the batch: config/step3_download.yaml, config/step3_parse.yaml and "
+        "config/cif_only_export.yaml (min_model_plddt, the training shard size). "
         "Permanent download failures are definitive (HTTP 404/410, model or version absent from the "
         "AlphaFold DB API) or transient (any other reason). Definitive download failures and parse "
         "failures become exclusions and the batch completes. Transient download failures do not show "
@@ -573,49 +505,6 @@ def _universe(args: argparse.Namespace) -> int:
     )
 
 
-def _enclosing_workspace(path: Path) -> Path | None:
-    """The marked workspace (a batch root) that holds path, if any."""
-    return next((parent for parent in path.resolve().parents if is_workspace(parent)), None)
-
-
-def _export(args: argparse.Namespace) -> int:
-    from .export import export_cif_only
-
-    batch_root = args.batch_root or _enclosing_workspace(args.model_metadata)
-    if batch_root is None and not (args.download_state and args.parse_state):
-        print(
-            "warning: afdb export: no batch root (--batch-root) and no --download-state/--parse-state: "
-            "the exclusion reasons come from the model metadata only",
-            file=sys.stderr,
-        )
-    return _print(
-        export_cif_only(
-            args.selection.resolve(),
-            args.model_metadata.resolve(),
-            args.backbone_dir.resolve(),
-            args.output_dir.resolve(),
-            download_state_path=args.download_state.resolve() if args.download_state else None,
-            parse_state_path=args.parse_state.resolve() if args.parse_state else None,
-            min_model_plddt=args.min_model_plddt,
-            batch_root=batch_root.resolve() if batch_root else None,
-        )
-    )
-
-
-def _compact(args: argparse.Namespace) -> int:
-    from .export import compact_training_backbones
-
-    return _print(
-        compact_training_backbones(
-            args.active_metadata,
-            args.canonical_backbone_dir,
-            args.output_dir,
-            exclusions_path=args.exclusions,
-            training_models_per_backbone_shard=args.training_models_per_backbone_shard,
-        )
-    )
-
-
 def _batch_prepare(args: argparse.Namespace) -> int:
     from .batch import next_rank_start, prepare_batch
 
@@ -695,25 +584,17 @@ def _dispatch(args: argparse.Namespace) -> CommandResult:
         kwargs["retry_failed"] = args.retry_failed
     if hasattr(args, "overwrite"):
         kwargs["overwrite"] = args.overwrite
-    key = (args.step, args.command)
-    if key == ("step3", "download-cif"):
-        from .steps.step3_download_cif import run
-    elif key == ("step3", "parse-cif"):
-        from .steps.step3_parse_cif import run
-    elif args.step == "step4":
-        # The PAE step is optional: its dependencies are in the "pae" extra.
-        from .pae import require_pae_extra
+    # The PAE step is optional: its dependencies are in the "pae" extra.
+    from .pae import require_pae_extra
 
-        require_pae_extra()
-        from .steps import step4_pae
+    require_pae_extra()
+    from .steps import step4_pae
 
-        run = {
-            "prepare-pae": step4_pae.prepare,
-            "download-pae": step4_pae.download,
-            "parse-pae": step4_pae.parse,
-        }[args.command]
-    else:
-        raise AssertionError(key)
+    run = {
+        "prepare-pae": step4_pae.prepare,
+        "download-pae": step4_pae.download,
+        "parse-pae": step4_pae.parse,
+    }[args.command]
     return run(args.config, **kwargs)
 
 
@@ -735,30 +616,23 @@ def _summary(result: CommandResult) -> str:
     return json.dumps(payload, indent=2, sort_keys=True)
 
 
-# Exit codes of the exceptions that are not AfdbError (which carry their own): a missing input or
-# an output that would be overwritten blocks the command (3), an invalid argument value is a
-# usage error (2); any other failure is a runtime failure (5), and an interruption is 130.
-EXCEPTION_EXIT_CODES = (
-    ((FileNotFoundError, FileExistsError), PreflightBlocked.exit_code),
-    ((ValueError,), ConfigurationError.exit_code),
-    ((RuntimeError,), RuntimeFailure.exit_code),
-)
+def _step4(args: argparse.Namespace) -> int:
+    """afdb step4 <command>: one PAE step (afdb.steps.step4_pae), its summary JSON on stdout."""
+    print(_summary(_dispatch(args)))
+    return 0
 
 
 def run_handler(args: argparse.Namespace) -> int:
-    """Run a production command (select ... split) and map its exception to the documented exit
-    code, with a one-line message on stderr; a traceback only for an unexpected exception type."""
+    """Run a command and map its exception to the documented exit code (afdb.config.exit_code),
+    with a one-line message on stderr; a traceback only for an unexpected exception type."""
     command = " ".join(part for part in (args.step, getattr(args, "command", None)) if part)
     try:
         return args.handler(args)
     except KeyboardInterrupt:
         print(f"afdb {command}: interrupted", file=sys.stderr)
         return 130
-    except AfdbError as exc:
-        print(f"afdb {command}: {type(exc).__name__}: {exc}", file=sys.stderr)
-        return exc.exit_code
     except Exception as exc:
-        code = next((code for types, code in EXCEPTION_EXIT_CODES if isinstance(exc, types)), None)
+        code = exit_code(exc)
         if code is None:
             traceback.print_exc()
             code = RuntimeFailure.exit_code
@@ -767,66 +641,5 @@ def run_handler(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    # The production commands print their JSON; their failures exit with the documented codes.
-    if hasattr(args, "handler"):
-        return run_handler(args)
-    command = f"{args.step} {args.command}"
-    config = Path(args.config).expanduser().resolve()
-    try:
-        result = _dispatch(args)
-    except KeyboardInterrupt:
-        print(
-            json.dumps(
-                {"command": command, "config": str(config), "status": "FAIL", "exit_code": 130}, indent=2
-            ),
-            file=sys.stderr,
-        )
-        return 130
-    except AfdbError as exc:
-        try:
-            root = find_project_root(config)
-        except AfdbError:
-            root = Path("<unresolved>")
-        print(
-            json.dumps(
-                {
-                    "command": command,
-                    "config": str(config),
-                    "project_root": str(root),
-                    "dry_run": bool(args.dry_run),
-                    "resume": bool(getattr(args, "resume", False)),
-                    "overwrite": bool(getattr(args, "overwrite", False)),
-                    "status": exc.status,
-                    "inputs": [],
-                    "outputs": [],
-                    "counts": {},
-                    "report": None,
-                    "message": str(exc),
-                    "exit_code": exc.exit_code,
-                },
-                indent=2,
-            ),
-            file=sys.stderr,
-        )
-        return exc.exit_code
-    except Exception as exc:
-        if not args.dry_run:
-            traceback.print_exc()
-        print(
-            json.dumps(
-                {
-                    "command": command,
-                    "config": str(config),
-                    "status": "FAIL",
-                    "message": str(exc),
-                    "exit_code": 5,
-                },
-                indent=2,
-            ),
-            file=sys.stderr,
-        )
-        return 5
-    print(_summary(result))
-    return 0
+    # Every command prints its result on stdout; a failure exits with the documented code.
+    return run_handler(build_parser().parse_args(argv))

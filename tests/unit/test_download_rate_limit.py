@@ -11,7 +11,7 @@ import pandas as pd
 import pytest
 import yaml
 
-from afdb import cli
+from afdb import batch
 from afdb.batch import prepare_batch
 from afdb.config import load_yaml_strict
 from afdb.download import (
@@ -159,12 +159,22 @@ def _report(config: Path) -> dict:
     return json.loads((config.parents[1] / "reports/step3b_full_download_result.json").read_text())
 
 
+def _download(config: Path, *, retry_failed: bool = False) -> str:
+    """The download stage of afdb batch run on the batch of config; it always resumes."""
+    root = config.parents[1]
+    manifest = json.loads((root / "batch_manifest.json").read_text())
+    return batch._download(root, manifest, retry_failed=retry_failed)
+
+
 def test_429_storm_spends_its_budget_and_becomes_a_permanent_failure(
     tmp_path: Path, monkeypatch, clock
 ) -> None:
     log, storm = [], _path(MODELS[0])
     config = _workspace(tmp_path, monkeypatch, {storm: [(429, {})] * 50}, log, clock, max_429_retries=6)
-    assert cli.main(["step3", "download-cif", "--config", str(config)]) == 5  # FAIL_SYSTEMIC
+    # 1 of 2 models: FAIL_SYSTEMIC, but every other model is a permanent failure, so the batch
+    # (continue_on_permanent_failure) goes on with it as an exclusion.
+    assert _download(config) == "1 downloaded, 1 permanent failures"
+    assert _report(config)["status"] == "FAIL_SYSTEMIC"
     row = _state(config, MODELS[0])
     assert (row["state"], row["error_message"]) == ("PERMANENT_FAILURE", "HTTP_429")
     # 1 + 6 retries, beyond max_attempts (5); the spent budget skips the API lookup.
@@ -180,12 +190,15 @@ def test_retry_failed_resets_and_recovers_permanent_failures(tmp_path: Path, mon
     log, storm = [], _path(MODELS[0])
     script = {storm: [(429, {})] * 50}
     config = _workspace(tmp_path, monkeypatch, script, log, clock, max_429_retries=1)
-    argv = ["step3", "download-cif", "--config", str(config)]
-    assert cli.main(argv) == 5 and _state(config, MODELS[0])["state"] == "PERMANENT_FAILURE"
+    assert _download(config) == "1 downloaded, 1 permanent failures"
+    assert _state(config, MODELS[0])["state"] == "PERMANENT_FAILURE"
     sent = len(log)
-    assert cli.main([*argv, "--resume"]) == 5 and len(log) == sent  # --resume keeps the failure
+    # Run again, the download resumes and keeps the failure: nothing is requested.
+    assert _download(config) == "1 downloaded, 1 permanent failures" and len(log) == sent
     script[storm].clear()
-    assert cli.main([*argv, "--retry-failed"]) == 0
+    assert _download(config, retry_failed=True) == (
+        "2 downloaded, 0 permanent failures (1 of 1 retried recovered)"
+    )
     assert [path for _, path in log[sent:]] == [storm]
     row, report = _state(config, MODELS[0]), _report(config)
     assert (row["state"], row["error_message"]) == ("DOWNLOADED_UNPARSED", None)
@@ -210,14 +223,13 @@ def test_report_keeps_the_counts_of_every_run(tmp_path: Path, monkeypatch, clock
     log = []
     script = {_path(MODELS[0]): [(429, {"Retry-After": "30"})]}
     config = _workspace(tmp_path, monkeypatch, script, log, clock)
-    argv = ["step3", "download-cif", "--config", str(config)]
-    assert cli.main(argv) == 0
+    assert _download(config) == "2 downloaded, 0 permanent failures"
     first = _report(config)
     # Every model downloaded: COMPLETE, not COMPLETE_WITH_ISOLATED_FAILURES.
     assert (first["status"], first["permanent_failures"]) == ("COMPLETE", 0)
     assert first["runs"][0]["metrics"]["http_429"] == 1 and first["cooldown_seconds_total"] == 30
     # A resume downloads nothing; the 429 and the cooldown of the first run stay in the report.
-    assert cli.main([*argv, "--resume"]) == 0
+    assert _download(config) == "2 downloaded, 0 permanent failures"
     report = _report(config)
     assert (report["status"], report["batch_metrics"][0]["http_429"], report["cooldown_seconds_total"]) == (
         "COMPLETE",
@@ -269,7 +281,7 @@ def test_old_config_without_rate_limit_loads_with_the_defaults(tmp_path: Path, m
     del document["rate_limit"], document["fixed_concurrency"]
     config.write_text(yaml.safe_dump(document, sort_keys=False))
     assert rate_limit_config(load_yaml_strict(config, "step3_download")) == RATE_LIMIT_DEFAULTS
-    assert cli.main(["step3", "download-cif", "--config", str(config)]) == 0
+    assert _download(config) == "2 downloaded, 0 permanent failures"
     report = _report(config)
     assert (report["concurrency"], report["cooldown_seconds_total"], report["retried_failed"]) == (2, 0, 0)
     # The default min_interval_seconds spaces the two request starts.

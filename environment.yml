@@ -31,7 +31,7 @@ dependencies:
   - tqdm==4.67.3
   # The optional [pae] extra (afdb step4, afdb batch pae).
   - ijson==3.5.1
-  # mkdssp (DSSP >= 4, mmCIF input): secondary structure in afdb step3 parse-cif (dssp block).
+  # mkdssp (DSSP >= 4, mmCIF input): secondary structure in the parse of afdb batch run (dssp block).
   # 4.5.8 is the last conda-forge DSSP built against numpy 1.x; 4.6 needs numpy 2. It ships a
   # 500 MB compound dictionary that makes each run slow: the parse runs it with the small subset
   # it also ships (dssp.small_compound_dictionary, docs/OPERATIONS.md).

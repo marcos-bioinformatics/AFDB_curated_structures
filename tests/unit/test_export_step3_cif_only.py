@@ -415,34 +415,6 @@ def test_parsed_ok_model_without_mean_plddt_fails(tmp_path: Path) -> None:
         MODULE.export_cif_only(selection, models, backbone, tmp_path / "final")
 
 
-def test_cli_min_model_plddt(tmp_path: Path) -> None:
-    from afdb import cli
-
-    selection, models, backbone, _ = _inputs(tmp_path, PLDDT_STATUSES, PLDDT_MEANS)
-    argv = [
-        "export",
-        "--selection",
-        str(selection),
-        "--model-metadata",
-        str(models),
-        "--backbone-dir",
-        str(backbone),
-    ]
-    assert cli.main([*argv, "--output-dir", str(tmp_path / "default")]) == 0
-    assert (
-        json.loads((tmp_path / "default/cif_only_export_contract.json").read_text())["min_model_plddt"]
-        == 70.0
-    )
-    assert cli.main([*argv, "--output-dir", str(tmp_path / "x80"), "--min-model-plddt", "80"]) == 0
-    assert _exclusions(tmp_path / "x80").exclusion_reason.value_counts()[MODULE.LOW_MODEL_PLDDT] == 3
-    assert json.loads((tmp_path / "x80/cif_only_export_contract.json").read_text())["min_model_plddt"] == 80.0
-    with pytest.raises(SystemExit):
-        cli.main([*argv, "--output-dir", str(tmp_path / "bad"), "--min-model-plddt", "100"])
-    # The CLI default is the exporter's.
-    args = cli.build_parser().parse_args([*argv, "--output-dir", "out"])
-    assert args.min_model_plddt == MODULE.DEFAULT_MIN_MODEL_PLDDT
-
-
 def _state_table(path: Path, table: str, rows: list[tuple]) -> None:
     """The columns of the download and parse states that the export reads."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -505,27 +477,6 @@ def test_a_named_state_must_exist(tmp_path: Path) -> None:
             selection, models, backbone, root / "final", download_state_path=root / "missing.sqlite"
         )
     assert not (root / "final").exists()
-
-
-def test_cli_export_reads_the_states_of_its_batch(tmp_path: Path, capsys) -> None:
-    from afdb import cli
-
-    root = tmp_path / "b000"
-    selection, models, backbone = _batch_with_states(root)
-    argv = ["export", "--selection", str(selection), "--model-metadata", str(models), "--backbone-dir"]
-    argv.append(str(backbone))
-    assert cli.main([*argv, "--output-dir", str(root / "a"), "--batch-root", str(root)]) == 0
-    # Outside a marked workspace and without --batch-root: the metadata reasons, with a warning.
-    capsys.readouterr()
-    assert cli.main([*argv, "--output-dir", str(root / "b")]) == 0
-    assert "warning: afdb export: no batch root" in capsys.readouterr().err
-    # The marked workspace that holds the model metadata is the default batch root.
-    (root / ".afdb-workspace.json").write_text(json.dumps({"schema_version": "afdb.workspace.v1"}))
-    assert cli.main([*argv, "--output-dir", str(root / "c")]) == 0
-    assert "warning" not in capsys.readouterr().err
-    assert _exclusions(root / "a").exclusion_reason.to_dict()["AF-P2-F1"] == "API_HTTP_503"
-    assert _exclusions(root / "b").exclusion_reason.to_dict()["AF-P2-F1"] == "FILE_MISSING"
-    assert _exclusions(root / "c").exclusion_reason.to_dict()["AF-P2-F1"] == "API_HTTP_503"
 
 
 def _with_run_provenance(model_path: Path, root: Path, run: int) -> None:

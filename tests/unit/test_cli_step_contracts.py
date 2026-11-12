@@ -25,11 +25,10 @@ def test_canonical_step4_contract_paths() -> None:
 
 
 def test_production_yamls_have_one_relative_root() -> None:
+    # No Step 3 configs: afdb batch prepare writes them into each batch (afdb.batch).
     yamls = sorted((ROOT / "config/production").glob("*.yaml"))
     assert [p.name for p in yamls] == [
         "cif_only_template.yaml",
-        "step3_download.yaml",
-        "step3_parse.yaml",
         "step4_download.yaml",
         "step4_parse.yaml",
         "step4_prepare_pae.yaml",

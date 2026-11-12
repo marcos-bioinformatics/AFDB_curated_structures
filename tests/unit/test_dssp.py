@@ -19,7 +19,7 @@ import pyarrow.parquet as pq
 import pytest
 import yaml
 
-from afdb import cli, dssp
+from afdb import batch, dssp
 from afdb.batch import prepare_batch
 from afdb.config import ConfigurationError, load_yaml_strict
 from afdb.download import prepare as prepare_download
@@ -392,6 +392,11 @@ def _real_batch(tmp_path: Path, dssp_config: dict) -> tuple[Path, Path]:
     return root, config
 
 
+def _parse(root: Path) -> str:
+    """The parse stage of afdb batch run on the batch; its summary line."""
+    return batch._parse(root, json.loads((root / "batch_manifest.json").read_text()))
+
+
 def test_a_dssp_failure_on_one_model_is_not_an_exclusion(tmp_path: Path, mkdssp: dict, capsys) -> None:
     failing = "AF-K5DDD0-F1"
     wrapper = _executable(
@@ -401,8 +406,8 @@ def test_a_dssp_failure_on_one_model_is_not_an_exclusion(tmp_path: Path, mkdssp:
             f'exec "{mkdssp["executable"]}" "$@"\n'
         ),
     )
-    root, config = _real_batch(tmp_path, {"executable": str(wrapper)})
-    assert cli.main(["step3", "parse-cif", "--config", str(config)]) == 0
+    root, _ = _real_batch(tmp_path, {"executable": str(wrapper)})
+    assert _parse(root) == "3 PARSED_OK, 1 without DSSP"
     assert "DSSP gave no secondary structure for 1 models {'FAILED': 1}" in capsys.readouterr().err
     summary = json.loads((root / "reports/step3c_full_parse_summary.json").read_text())
     assert summary["status_counts"] == {"PARSED_OK": 3}
@@ -443,15 +448,16 @@ def test_a_dssp_failure_on_one_model_is_not_an_exclusion(tmp_path: Path, mkdssp:
 
 def test_parse_without_the_dssp_executable_stops_before_writing(tmp_path: Path) -> None:
     root, config = _real_batch(tmp_path, {"executable": str(tmp_path / "no-mkdssp")})
-    for extra in (["--dry-run"], []):
-        assert cli.main(["step3", "parse-cif", "--config", str(config), *extra]) == 2
+    # A configuration error (exit 2) before anything is written.
+    with pytest.raises(ConfigurationError, match="no-mkdssp"):
+        _parse(root)
     assert not (root / "state/step3c").exists() and not model_shards_dir(root).exists()
 
     # dssp.enabled: false parses without DSSP: null DSSP fields, status DISABLED.
     document = yaml.safe_load(config.read_text())
     document["dssp"]["enabled"] = False
     config.write_text(yaml.safe_dump(document, sort_keys=False))
-    assert cli.main(["step3", "parse-cif", "--config", str(config)]) == 0
+    assert _parse(root) == "3 PARSED_OK"
     metadata = pd.read_parquet(root / "data/parquet/step3c_model_metadata.parquet")
     assert metadata.dssp_status.eq("DISABLED").all() and metadata.dssp_version.isna().all()
     assert metadata[list(FRACTIONS)].isna().all().all()
