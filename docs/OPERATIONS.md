@@ -2,7 +2,8 @@
 
 How to run the pipeline in production batches: the batch lifecycle, what resume and retry do,
 the download rate-limit policy, disk sizing and the optional PAE step. `afdb <command> --help`
-documents every option.
+documents every option, and [COLUMNS.md](COLUMNS.md) every column of the model metadata and of
+the backbone rows.
 
 ## Environment
 
@@ -129,8 +130,11 @@ root.
 
    - *download*: the CIF files of the slice into `data/raw/afdb_cif/cif_raw/`.
    - *parse*: canonical Step 3 shards of 200 models in `data/parquet/step3c/` with per-model
-     and per-residue metadata and DSSP secondary structure.
-   - *export*: `final/afdb_cif_only_model_metadata_full.parquet` and the exclusions,
+     and per-residue metadata and DSSP secondary structure ([COLUMNS.md](COLUMNS.md) describes
+     the columns).
+   - *export*: `final/afdb_cif_only_model_metadata_full.parquet` (101 columns: the universe
+     columns, the Step 3 ones with the prefix `cif_`, `final_status` and `warnings`), the 54 of
+     them of `final/afdb_cif_only_model_metadata_compact.csv.gz`, and the exclusions,
      `final/cif_only_exclusions.parquet` and the same table tab-separated in
      `final/cif_only_exclusions.tsv.gz` (both with the same columns and types when empty).
      `PARSED_OK` models with a mean pLDDT of at least `min_model_plddt` (70 by default, in

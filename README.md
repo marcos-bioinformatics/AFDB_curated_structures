@@ -166,11 +166,14 @@ WORK/
 ```
 
 Each training model carries its cluster (representative, cluster pLDDT and
-size, dark flag, taxon), its confidence (mean pLDDT, pLDDT bands, low-confidence
-tails and internal spans), its secondary structure fractions and its shape and
-packing (radius of gyration, contacts by sequence range). The backbone shards
-hold, per residue, the amino acid, the N, CA, C and O coordinates, the pLDDT,
-the DSSP state and the phi, psi and omega angles.
+size, dark flag, taxon), the outcome of its parse and the integrity checks the
+exclusions rest on (chains, breaks, lengths, backbone completeness), its
+confidence (mean pLDDT, pLDDT bands, low-confidence tails and internal spans),
+its secondary structure fractions and its shape and packing (radius of
+gyration, contacts by sequence range). The backbone shards hold, per residue,
+the amino acid, the N, CA, C and O coordinates, the pLDDT, the DSSP state and
+the phi, psi and omega angles. [docs/COLUMNS.md](docs/COLUMNS.md) describes
+every column.
 
 Two runs of the same batch write byte-identical files in `final/`, except
 `provenance.parquet`.
