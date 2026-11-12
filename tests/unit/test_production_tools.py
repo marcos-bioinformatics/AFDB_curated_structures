@@ -257,14 +257,9 @@ def test_finalize_writes_paths_relative_to_the_manifest_and_survives_a_move(tmp_
     assert result["training_shards"][0]["path"] == "b1/final/training_backbone_shards/backbone-00000.parquet"
     assert result["production_universe_manifest"]["path"] == Path(os.path.relpath(universe, work)).as_posix()
     # The whole tree copied elsewhere: afdb split --dataset-manifest still finds the batch, by its
-    # batch_root or, in a manifest without it, by the training shard.
+    # batch_root.
     moved = tmp_path / "moved"
     shutil.copytree(site, moved)
-    assert split.dataset_batch_roots(moved / "work/dataset.json") == [(moved / "work/b1").resolve()]
-    document = json.loads((moved / "work/dataset.json").read_text())
-    for item in document["batches"]:
-        del item["batch_root"]
-    (moved / "work/dataset.json").write_text(json.dumps(document))
     assert split.dataset_batch_roots(moved / "work/dataset.json") == [(moved / "work/b1").resolve()]
 
 

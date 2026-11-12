@@ -93,7 +93,7 @@ def cluster_files(tag: str) -> tuple[str, str]:
     return f"afdb_clusters_{tag}.parquet", f"afdb_clusters_{tag}_summary.json"
 
 
-CLUSTERS, CLUSTER_SUMMARY = cluster_files(DEFAULT_GATE_TAG)
+CLUSTERS = cluster_files(DEFAULT_GATE_TAG)[0]
 SUMMARY_GLOB = cluster_files("*")[1]
 
 
@@ -197,26 +197,28 @@ def connect(temp_dir: Path, memory_limit: str, threads: int) -> Iterator[duckdb.
             con.close()
 
 
-def publish_json(path: Path, document: Mapping[str, Any]) -> None:
-    """Write a JSON document through a fresh temporary file, so it keeps the umask permissions."""
+@contextmanager
+def replacing(path: Path) -> Iterator[Path]:
+    """A fresh temporary path next to path, so the file written there keeps the umask permissions;
+    it is renamed into place when the block succeeds."""
     temporary = temp_path(path)
     temporary.unlink()
     try:
-        write_json(temporary, document)
+        yield temporary
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def publish_json(path: Path, document: Mapping[str, Any]) -> None:
+    with replacing(path) as temporary:
+        write_json(temporary, document)
 
 
 def copy_to(con: duckdb.DuckDBPyConnection, query: str, path: Path, options: str) -> None:
     """COPY a query through a temporary file next to path, then rename it into place."""
-    temporary = temp_path(path)
-    temporary.unlink()
-    try:
+    with replacing(path) as temporary:
         con.execute(f"COPY ({query}) TO '{sql_path(temporary)}' ({options})")
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def copy_parquet(

@@ -11,8 +11,6 @@ from typing import Any
 from .config import (
     AfdbError,
     ConfigurationError,
-    IntegrityError,
-    LockOccupied,
     PreflightBlocked,
     RuntimeFailure,
     config_path,
@@ -36,7 +34,6 @@ class CommandResult:
     outputs: list[str] = field(default_factory=list)
     counts: dict[str, Any] = field(default_factory=dict)
     report: str | None = None
-    exit_code: int = 0
 
 
 def read_and_preflight(
@@ -73,12 +70,6 @@ def read_and_preflight(
 
 def finish_internal(result: CommandResult, return_code: int) -> CommandResult:
     if return_code != 0:
-        if return_code == 3:
-            raise PreflightBlocked("the internal preflight blocked the run")
-        if return_code == 4:
-            raise IntegrityError("the internal runner detected an integrity failure")
-        if return_code == 6:
-            raise LockOccupied("the internal lock is held")
         raise RuntimeFailure(f"the internal runner exited with code {return_code}")
     return result
 
@@ -486,7 +477,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="report",
         help="report: measure and report the structural similarity to train without moving "
         "clusters; enforce: also move to train the val/test clusters with a structural "
-        "hit (the previous behaviour) (default %(default)s)",
+        "hit (default %(default)s)",
     )
     split.add_argument(
         "--fold-tm",
@@ -675,30 +666,26 @@ def _batch_finalize(args: argparse.Namespace) -> int:
 def _split(args: argparse.Namespace) -> int:
     from .split import run_split
 
-    try:
-        document = run_split(
-            args.universe,
-            args.out,
-            batch_roots=args.batch_root,
-            dataset_manifest=args.dataset_manifest,
-            fractions=args.fractions,
-            seed=args.seed,
-            seq_id=args.seq_id,
-            seq_cov=args.seq_cov,
-            tm=args.tm,
-            fold_tm=args.fold_tm,
-            structure_action=args.structure_action,
-            fold_novel_search=args.fold_novel_search,
-            mmseqs=args.mmseqs,
-            foldseek=args.foldseek,
-            threads=args.threads,
-            structure_audit=not args.no_structure_audit,
-            max_rounds=args.max_rounds,
-            dry_run=args.dry_run,
-        )
-    except AfdbError as exc:
-        print(f"afdb split: {exc}", file=sys.stderr)
-        return exc.exit_code
+    document = run_split(
+        args.universe,
+        args.out,
+        batch_roots=args.batch_root,
+        dataset_manifest=args.dataset_manifest,
+        fractions=args.fractions,
+        seed=args.seed,
+        seq_id=args.seq_id,
+        seq_cov=args.seq_cov,
+        tm=args.tm,
+        fold_tm=args.fold_tm,
+        structure_action=args.structure_action,
+        fold_novel_search=args.fold_novel_search,
+        mmseqs=args.mmseqs,
+        foldseek=args.foldseek,
+        threads=args.threads,
+        structure_audit=not args.no_structure_audit,
+        max_rounds=args.max_rounds,
+        dry_run=args.dry_run,
+    )
     _print(document)
     return 1 if document["status"] == "NOT_CONVERGED" else 0
 
@@ -746,7 +733,7 @@ def _summary(result: CommandResult) -> str:
         "outputs": result.outputs,
         "counts": result.counts,
         "report": result.report,
-        "exit_code": result.exit_code,
+        "exit_code": 0,
     }
     return json.dumps(payload, indent=2, sort_keys=True)
 
@@ -845,4 +832,4 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 5
     print(_summary(result))
-    return result.exit_code
+    return 0

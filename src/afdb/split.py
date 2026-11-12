@@ -17,13 +17,13 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 from collections.abc import Callable, Collection, Iterable, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -33,8 +33,8 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from .batch import DATASET_SCHEMA_VERSION, _read_batch_manifest, _resolve_under
-from .clusters import publish_json, sql_path, utc_now
+from .batch import DATASET_SCHEMA_VERSION, _read_batch_manifest, _relative, _resolve_under
+from .clusters import publish_json, read_json, replacing, sql_path, utc_now
 from .config import ConfigurationError, IntegrityError, PreflightBlocked, RuntimeFailure, sha256_file
 from .download import raw_path
 from .universe import UNIVERSE_KEY, _fingerprint, universe_fingerprint
@@ -71,55 +71,20 @@ FOLDSEEK_EXHAUSTIVE_ARGS = ("--alignment-type", "1", "--exhaustive-search", "1",
 # audit rounds alone (cheaper on very large audits, less sensitive).
 FOLD_NOVEL_SEARCHES = ("exhaustive", "prefilter")
 DEFAULT_FOLD_NOVEL_SEARCH = "exhaustive"
-# tier_scope: dataset when every active model of the dataset manifest was audited (the tiers are
-# final for that dataset), else audited_batches (provisional: train models outside the audited
-# batches were not searched).
-TIER_SCOPES = ("dataset", "audited_batches")
 # Where `afdb batch prepare` stores the CIFs of a batch (download storage root, parse input).
 CIF_ROOT = "data/raw/afdb_cif/cif_raw"
 CLUSTER_SPLIT, MODEL_SPLIT = "cluster_split.parquet", "model_split.parquet"
 LEAKAGE_PAIRS, MOVED_CLUSTERS, MANIFEST = "leakage_pairs.tsv", "moved_clusters.tsv", "split_manifest.json"
-PAIR_COLUMNS = [
-    "round",
-    "kind",
-    "search",
-    "enforced",
-    "query",
-    "query_rep_id",
-    "query_split",
-    "target",
-    "target_rep_id",
-    "score",
-    "identity",
-    "qcov",
-    "tcov",
-    "qtmscore",
-    "ttmscore",
-]
 SCORE_COLUMNS = ["score", "identity", "qcov", "tcov", "qtmscore", "ttmscore"]
-MOVED_COLUMNS = [
-    "rep_id",
-    "from_split",
-    "round",
-    "kinds",
-    "leak_pairs",
-    "example_query",
-    "example_target",
-    "example_kind",
-    "example_score",
-]
-SIMILARITY_COLUMNS = [
-    "seq_max_id_to_train",
-    "seq_best_qcov",
-    "seq_best_tcov",
-    "seq_best_target",
-    "struct_max_tm_to_train",
-    "struct_best_qtm",
-    "struct_best_ttm",
-    "struct_best_target",
-    "struct_best_search",
-    "struct_hit_to_train",
-]
+PAIR_COLUMNS = ["round", "kind", "search", "enforced", "query", "query_rep_id", "query_split"]
+PAIR_COLUMNS += ["target", "target_rep_id", *SCORE_COLUMNS]
+# The hits of the searches: the pair columns and leak, the pair passes the threshold of its kind.
+HIT_COLUMNS = [*PAIR_COLUMNS, "leak"]
+MOVED_COLUMNS = ["rep_id", "from_split", "round", "kinds", "leak_pairs"]
+MOVED_COLUMNS += ["example_query", "example_target", "example_kind", "example_score"]
+SIMILARITY_COLUMNS = ["seq_max_id_to_train", "seq_best_qcov", "seq_best_tcov", "seq_best_target"]
+SIMILARITY_COLUMNS += ["struct_max_tm_to_train", "struct_best_qtm", "struct_best_ttm", "struct_best_target"]
+SIMILARITY_COLUMNS += ["struct_best_search", "struct_hit_to_train"]
 # Columns of cluster_split.parquet on the val and test clusters (TIER_RULE, run_split).
 TIER_CONTEXT_COLUMNS = ["tier_search", "tier_scope", "tier_provisional", "tier_audited_train_fraction"]
 NORMALISATIONS = {
@@ -284,44 +249,20 @@ def read_clusters(con: duckdb.DuckDBPyConnection, universe: Path) -> pd.DataFram
     return clusters.drop(columns="inconsistent")
 
 
-def _relative(path: Path | str, base: Path) -> str:
-    """path relative to the directory base (with '..' when it lies outside), POSIX style."""
-    return Path(os.path.relpath(Path(path).resolve(), base.resolve())).as_posix()
-
-
 def dataset_batch_roots(path: Path) -> list[Path]:
-    """The batch roots of a finalized dataset manifest. Its paths are relative to its directory
-    (absolute in manifests of earlier versions): each batch's batch_root, or for manifests
-    without it the batch above each training shard."""
+    """The batch roots of a finalized dataset manifest: the batch_root of each of its batches,
+    relative to the directory of the manifest."""
     path = path.expanduser().resolve()
-    document = json.loads(path.read_text(encoding="utf-8"))
+    document = read_json(path)
     if document.get("dataset_schema_version") != DATASET_SCHEMA_VERSION:
         raise ConfigurationError(f"not an afdb dataset manifest: {path}")
-    base = path.parent
     roots: dict[str, Path] = {}
-    for batch in document.get("batches", []):
-        if batch.get("batch_root") is None:
-            continue
-        root = (base / batch["batch_root"]).resolve()
+    for batch in document["batches"]:
+        root = (path.parent / batch["batch_root"]).resolve()
         manifest = root / "batch_manifest.json"
-        if not manifest.is_file() or (
-            json.loads(manifest.read_text(encoding="utf-8")).get("batch_id") != batch["batch_id"]
-        ):
+        if not manifest.is_file() or read_json(manifest).get("batch_id") != batch["batch_id"]:
             raise PreflightBlocked(f"no batch {batch['batch_id']} at {root} (dataset manifest {path})")
         roots.setdefault(batch["batch_id"], root)
-    for shard in document["training_shards"]:
-        if shard["batch_id"] in roots:
-            continue
-        for parent in (base / shard["path"]).resolve().parents:
-            manifest = parent / "batch_manifest.json"
-            if (
-                manifest.is_file()
-                and json.loads(manifest.read_text(encoding="utf-8")).get("batch_id") == shard["batch_id"]
-            ):
-                roots.setdefault(shard["batch_id"], parent)
-                break
-        else:
-            raise PreflightBlocked(f"no batch {shard['batch_id']} above the training shard {shard['path']}")
     return list(roots.values())
 
 
@@ -350,7 +291,7 @@ def load_batches(roots: Iterable[Path]) -> tuple[pd.DataFrame, list[dict[str, An
         )
         shards = [
             (_resolve_under(training_path.parent, shard["path"], "training shard"), shard["sha256"])
-            for shard in json.loads(training_path.read_text(encoding="utf-8"))["shards"]
+            for shard in read_json(training_path)["shards"]
         ]
         for path, expected in [
             (metadata_path, manifest["hashes"]["metadata_parquet"]),
@@ -411,13 +352,18 @@ def _tool_record(tool: dict[str, str]) -> dict[str, str]:
     return {"executable": Path(tool["path"]).name, "version": tool["version"]}
 
 
-def _run(command: list[str], name: str) -> None:
+def _easy_search(tool: str, name: str, work: Path, inputs: Sequence[str], arguments: Sequence[str]) -> Path:
+    """Run `tool easy-search` on the query and target `inputs` (names in `work`); its hits file."""
+    out = work / "hits.tsv"
+    command = [tool, "easy-search", *(str(work / item) for item in inputs), str(out), str(work / "tmp")]
+    command += [*arguments, "-v", "1"]
     result = subprocess.run(command, capture_output=True, text=True)
     if result.returncode != 0:
         raise RuntimeFailure(
             f"{name} failed with exit code {result.returncode}: {' '.join(command)}\n"
             f"{(result.stderr or result.stdout)[-2000:]}"
         )
+    return out
 
 
 def _read_hits(path: Path, columns: list[str]) -> pd.DataFrame:
@@ -472,25 +418,8 @@ def sequence_search(
         with open(work / f"{name}.fasta", "w", encoding="utf-8") as handle:
             for model_id, sequence in zip(frame.model_id, frame.sequence, strict=True):
                 handle.write(f">{model_id}\n{sequence}\n")
-    out = work / "hits.tsv"
-    _run(
-        [
-            tool,
-            "easy-search",
-            str(work / "query.fasta"),
-            str(work / "target.fasta"),
-            str(out),
-            str(work / "tmp"),
-            *MMSEQS_ARGS,
-            "--threads",
-            str(threads),
-            "--format-output",
-            "query,target,fident,qcov,tcov",
-            "-v",
-            "1",
-        ],
-        "MMseqs2",
-    )
+    arguments = [*MMSEQS_ARGS, "--threads", str(threads), "--format-output", "query,target,fident,qcov,tcov"]
+    out = _easy_search(tool, "MMseqs2", work, ("query.fasta", "target.fasta"), arguments)
     hits = _read_hits(out, ["query", "target", "identity", "qcov", "tcov"])
     return sequence_hits(hits, seq_id=seq_id, seq_cov=seq_cov)
 
@@ -520,25 +449,8 @@ def structure_search(
             suffix = ".cif.gz" if str(path).endswith(".gz") else ".cif"
             (work / prefix / f"{prefix}{index}{suffix}").symlink_to(path)
             names[f"{prefix}{index}"] = model_id
-    out = work / "hits.tsv"
-    _run(
-        [
-            tool,
-            "easy-search",
-            str(work / "q"),
-            str(work / "t"),
-            str(out),
-            str(work / "tmp"),
-            *arguments,
-            "--threads",
-            str(threads),
-            "--format-output",
-            "query,target,qtmscore,ttmscore",
-            "-v",
-            "1",
-        ],
-        "Foldseek",
-    )
+    arguments += ["--threads", str(threads), "--format-output", "query,target,qtmscore,ttmscore"]
+    out = _easy_search(tool, "Foldseek", work, ("q", "t"), arguments)
     hits = _read_hits(out, ["query", "target", "qtmscore", "ttmscore"])
     # Entries are named after the links, plus _<chain> for multi-chain models.
     for column in ("query", "target"):
@@ -636,8 +548,7 @@ def resolve_leaks(
             break
         splits.update(dict.fromkeys(leaking, "train"))
         targets = models[models.rep_id.isin(leaking)]
-    columns = [*PAIR_COLUMNS, "leak"]
-    hits = _concat(hits, columns).reindex(columns=columns)
+    hits = _concat(hits, HIT_COLUMNS).reindex(columns=HIT_COLUMNS)
     hits = hits.astype(
         {**dict.fromkeys(SCORE_COLUMNS, float), "round": "int64", "leak": bool, "enforced": bool}
     )
@@ -697,9 +608,8 @@ def check_fold_novel(
         target_rep_id=found.target.map(rep_of),
     )
     found["query_split"] = found.query_rep_id.map(splits)
-    columns = [*PAIR_COLUMNS, "leak"]
-    hits = _concat([result["hits"], found.reindex(columns=columns)], columns).astype(result["hits"].dtypes)
-    result["hits"] = hits
+    hits = _concat([result["hits"], found.reindex(columns=HIT_COLUMNS)], HIT_COLUMNS)
+    result["hits"] = hits = hits.astype(result["hits"].dtypes)
     result["pairs"] = hits.loc[hits.leak, PAIR_COLUMNS].reset_index(drop=True)
     reached = found.loc[found.score >= fold_tm, "query_rep_id"]
     print(
@@ -817,18 +727,17 @@ def train_coverage(
     coverage["dataset"] = None
     complete = False
     if dataset is not None:
-        ids = {item["batch_id"] for item in [*dataset.get("batches", []), *dataset["training_shards"]]}
-        in_dataset = models.batch_id.isin(ids)
-        active = dataset.get("global_active_universe") or {}
+        in_dataset = models.batch_id.isin({batch["batch_id"] for batch in dataset["batches"]})
+        active = dataset["global_active_universe"]
         complete = universe_fingerprint(models.model_id[in_dataset]) == active
         coverage["dataset"] = {
-            "active_models": active.get("model_count"),
+            "active_models": active["model_count"],
             "audited_active_models": int(in_dataset.sum()),
             "complete": complete,
             "audited_train_models": int((in_dataset & train).sum()),
             "audited_train_clusters": int(models.rep_id[in_dataset & train].nunique()),
         }
-    coverage["scope"] = TIER_SCOPES[0] if complete else TIER_SCOPES[1]
+    coverage["scope"] = "dataset" if complete else "audited_batches"
     # The fraction of the reference train set searched: all of the dataset's when it is complete,
     # else that of the universe's train models.
     coverage["reference"] = "dataset" if complete else "universe"
@@ -902,15 +811,11 @@ def _tier_counts(clusters: pd.DataFrame, models: pd.DataFrame, column: str) -> d
 
 
 def _write(path: Path, frame: pd.DataFrame) -> None:
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    try:
+    with replacing(path) as temporary:
         if path.suffix == ".parquet":
             pq.write_table(pa.Table.from_pandas(frame, preserve_index=False), temporary, compression="zstd")
         else:
             frame.to_csv(temporary, sep="\t", index=False, na_rep="")
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def run_split(
@@ -959,7 +864,7 @@ def run_split(
     if dataset_manifest:
         dataset_manifest = dataset_manifest.expanduser().resolve()
         dataset_roots = dataset_batch_roots(dataset_manifest)
-        dataset = json.loads(dataset_manifest.read_text(encoding="utf-8"))
+        dataset = read_json(dataset_manifest)
     roots = [*dataset_roots, *batch_roots]
     audit = bool(roots)
     names = [CLUSTER_SPLIT, MANIFEST] + ([MODEL_SPLIT, LEAKAGE_PAIRS, MOVED_CLUSTERS] if audit else [])
@@ -1121,51 +1026,23 @@ def run_split(
     if audit:
         with tempfile.TemporaryDirectory(prefix=".afdb-split-", dir=out) as work:
             work = Path(work)
+            sequence = partial(
+                sequence_search, tools["sequence"]["path"], threads=threads, seq_id=seq_id, seq_cov=seq_cov
+            )
             searches: dict[str, Search] = {
-                "sequence": lambda q, t, n: sequence_search(
-                    tools["sequence"]["path"],
-                    q,
-                    t,
-                    work / f"round{n}-sequence",
-                    threads=threads,
-                    seq_id=seq_id,
-                    seq_cov=seq_cov,
-                )
+                "sequence": lambda q, t, n: sequence(q, t, work / f"round{n}-sequence")
             }
             if structure_audit:
-                searches["structure"] = lambda q, t, n: structure_search(
-                    tools["structure"]["path"], q, t, work / f"round{n}-structure", threads=threads, tm=tm
-                )
+                structure = partial(structure_search, tools["structure"]["path"], threads=threads, tm=tm)
+                searches["structure"] = lambda q, t, n: structure(q, t, work / f"round{n}-structure")
             result = resolve_leaks(models, splits, searches, max_rounds, enforce=enforce)
             check: dict[str, Any] = {"ran": False, "clusters": set()}
             if structure_audit and fold_novel_search == "exhaustive":
-                check = check_fold_novel(
-                    models,
-                    splits,
-                    result,
-                    lambda q, t: structure_search(
-                        tools["structure"]["path"],
-                        q,
-                        t,
-                        work / "fold-novel-check",
-                        threads=threads,
-                        tm=tm,
-                        exhaustive=True,
-                    ),
-                    fold_tm,
-                )
+                exhaustive = partial(structure, work=work / "fold-novel-check", exhaustive=True)
+                check = check_fold_novel(models, splits, result, exhaustive, fold_tm)
     clusters["split"] = clusters.rep_id.map(splits)
-    columns = [
-        "rep_id",
-        "split",
-        "initial_split",
-        "size_bin",
-        "rep_length_bin",
-        "is_dark",
-        "cluster_size",
-        "rep_length",
-        "n_models",
-    ]
+    columns = ["rep_id", "split", "initial_split", "size_bin", "rep_length_bin", "is_dark"]
+    columns += ["cluster_size", "rep_length", "n_models"]
     counts: dict[str, Any] = {
         "universe": {"clusters": _before_after(clusters), "models": _before_after(clusters, "n_models")}
     }
@@ -1193,31 +1070,13 @@ def run_split(
             **tier_context(clusters, coverage, check["clusters"], bool(result["rounds"]))
         )
         tier_of = clusters.set_index("rep_id")
-        for column in ("val_tier", "test_tier", "tier_provisional"):
+        tier_columns = ["val_tier", "test_tier", "tier_provisional"]
+        for column in tier_columns:
             models[column] = models.rep_id.map(tier_of[column])
-        columns += [
-            "audited",
-            "moved_round",
-            "struct_max_tm_to_train",
-            "val_tier",
-            "test_tier",
-            *TIER_CONTEXT_COLUMNS,
-        ]
-        model_split = models[
-            [
-                "model_id",
-                "rep_id",
-                "split",
-                "initial_split",
-                "in_universe",
-                "batch_id",
-                "batch_root",
-                *SIMILARITY_COLUMNS,
-                "val_tier",
-                "test_tier",
-                "tier_provisional",
-            ]
-        ]
+        columns += ["audited", "moved_round", "struct_max_tm_to_train", "val_tier", "test_tier"]
+        columns += TIER_CONTEXT_COLUMNS
+        model_columns = ["model_id", "rep_id", "split", "initial_split", "in_universe", "batch_id"]
+        model_split = models[[*model_columns, "batch_root", *SIMILARITY_COLUMNS, *tier_columns]]
         # batch_root relative to the output directory, as in the manifest.
         roots = {root: _relative(root, out) for root in model_split.batch_root.unique()}
         model_split = model_split.assign(batch_root=model_split.batch_root.map(roots))

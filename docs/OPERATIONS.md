@@ -213,8 +213,7 @@ universe manifest relative to its own directory, and `split_manifest.json` and
 `model_split.parquet` (`batch_root`) the universe, batches and dataset manifest relative to the
 `--out` directory; the split manifest names MMseqs2 and Foldseek with their version, without
 their path. Moving a workspace as a whole keeps these paths valid: `afdb split
---dataset-manifest` resolves them from the manifest's directory (absolute paths of manifests
-written by earlier versions still work).
+--dataset-manifest` resolves them from the manifest's directory.
 
 The PAE tables hashed in `pae_manifest.json` (`step4c_pae_metadata.parquet`,
 `step4c_pae_cif_joined.parquet` and their CSVs) follow the same rule: shard generation ids are

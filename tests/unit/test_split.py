@@ -832,13 +832,6 @@ def test_tiers_are_final_only_for_a_completely_audited_dataset(tmp_path: Path, m
             {
                 "dataset_schema_version": DATASET_SCHEMA_VERSION,
                 "batches": [{"batch_id": root.name, "batch_root": root.name} for root in batches],
-                "training_shards": [
-                    {
-                        "batch_id": root.name,
-                        "path": f"{root.name}/final/training_backbone_shards/backbone-00000.parquet",
-                    }
-                    for root in batches
-                ],
                 "global_active_universe": universe_fingerprint(model_ids),
             },
         )
@@ -910,13 +903,7 @@ def test_dataset_manifest_dry_run_and_input_errors(tmp_path: Path, monkeypatch, 
         dataset,
         {
             "dataset_schema_version": DATASET_SCHEMA_VERSION,
-            "training_shards": [
-                {
-                    "batch_id": name,
-                    "path": str(root / "final/training_backbone_shards/backbone-00000.parquet"),
-                }
-                for name, root in (("b1", batches[0]), ("b2", batches[1]))
-            ],
+            "batches": [{"batch_id": root.name, "batch_root": root.name} for root in batches],
         },
     )
     assert split.dataset_batch_roots(dataset) == batches
