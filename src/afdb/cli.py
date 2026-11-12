@@ -17,7 +17,6 @@ from .config import (
     find_project_root,
     is_workspace,
     load_yaml_strict,
-    warn_ignored_keys,
 )
 
 
@@ -48,7 +47,6 @@ def read_and_preflight(
 ) -> tuple[dict[str, Any], CommandResult]:
     path = Path(config_file).expanduser().resolve()
     cfg = load_yaml_strict(path, command_key)
-    warn_ignored_keys(cfg, command_key, path)
     root = find_project_root(path)
     input_paths = [config_path(cfg, root, key) for key in required_inputs]
     output_paths = [config_path(cfg, root, key) for key in outputs]
@@ -384,9 +382,8 @@ def build_parser() -> argparse.ArgumentParser:
     pae.add_argument(
         "--yes",
         action="store_true",
-        help="approve the full PAE download and parse of this run (the step4 commands need "
-        "PAE_FULL_DOWNLOAD_APPROVED=YES and PAE_FULL_PARSE_APPROVED=YES instead); without "
-        "--yes (and without --dry-run) nothing is written or downloaded",
+        help="approve the full PAE download and parse of this run; without --yes (and without "
+        "--dry-run) nothing is written or downloaded",
     )
     pae.epilog = (
         "Writes config/step4_prepare_pae.yaml, config/step4_download.yaml and config/step4_parse.yaml "

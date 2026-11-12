@@ -183,10 +183,6 @@ TOP_LEVEL_KEYS = {
 }
 
 
-def warn_ignored_keys(config: Mapping[str, Any], command: str, path: Path) -> None:
-    """Nothing: no accepted key is without effect. Kept for its caller in afdb.cli."""
-
-
 def load_yaml_strict(path: Path, command: str | None = None) -> dict[str, Any]:
     config_path = path.expanduser().resolve()
     if not config_path.is_file():
