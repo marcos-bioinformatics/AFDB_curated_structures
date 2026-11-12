@@ -41,11 +41,48 @@ afdb universe --output-dir OUT --accessions accession_ids.csv \
 
 The universe Parquet (`afdb_production_model_universe_avgplddt_gt85.parquet` with the default
 gates) is the input of every batch; `production_universe_manifest.json` is needed again by
-`afdb batch finalize`. `afdb universe --help` lists its rules (model ID class, one model per
-accession and residue range, lengths 40-1,200); among them, an entry (accession) that is a
-cluFlag 1 member of more than one selected cluster is left out, since its cluster is ambiguous:
-`afdb members` lists those entries in `ambiguous_entry_ids_<tag>.tsv.gz` and the universe
-manifest counts them (`ambiguous_entry_id_count`).
+`afdb batch finalize`. The rules, with the manifest fields that count what each one did:
+
+- **Clusters.** `afdb select` keeps the clusters of file 2 whose representative pLDDT is above R
+  and whose average pLDDT is above A, both strict (90 and 85 by default; `cluster_filter`).
+- **Members.** `afdb members` takes the cluFlag 1 rows of file 1 of those clusters (in v6,
+  cluFlag 1 means clustered in AFDB clusters by Foldseek, 2 clustered in AFDB50 by MMseqs2 only)
+  and drops exact duplicate rows (`exact_duplicate_membership_count`). nMem of file 2 is audited
+  against them, not enforced: `nmem_audit` compares, per selected cluster, nMem with its cluFlag
+  1 rows (`flag1_rows`) and with its distinct members (`distinct_members`); since the upstream
+  correction of cluFlag on 2026-08-10 they differ for part of the clusters
+  (`sources.afdbclusters.cluflag_correction` records whether the download predates it).
+- **Ambiguous entries.** An entry (accession) that is a cluFlag 1 member of more than one
+  selected cluster is left out, since its cluster is ambiguous: `afdb members` lists those
+  entries in `ambiguous_entry_ids_<tag>.tsv.gz` and the universe manifest counts them
+  (`ambiguous_entry_id_count`).
+- **Models.** `afdb universe` joins the other members to their rows of `accession_ids.csv`
+  (`accession_join`) and keeps the valid ones (a non-empty model_id, a positive model_version
+  and `1 <= model_start <= model_end`; `invalid_model_rows`) of 40 to 1,200 residues,
+  `model_end - model_start + 1` (`out_of_length_range_rows`), once per model_id
+  (`duplicate_model_id_count`).
+- **Model ID class.** Only model_ids of the AFDB UniProt class `AF-<accession>-F<n>` (the
+  model's own accession, n >= 1), the models the AFDB Foldseek clusters were computed on.
+- **One model per range.** Among the `AF-<accession>-F<n>` models of one accession,
+  model_start and model_end, the one with the highest model_version is kept, then the smallest
+  model_id. The other models of that range with an equal or lower model_version, whatever their
+  ID class, are listed with the kept model in `same_range_duplicates_<tag>.tsv.gz`
+  (`same_range_duplicates`); every other model that the class rule leaves out is listed in
+  `model_id_class_exclusions_<tag>.tsv.gz`, with reason `non_uniprot_model_id_class` (another ID
+  scheme, such as `AF-<number>`) or `model_id_accession_mismatch` (`AF-<other
+  accession>-F<n>`) (`model_id_class`). Both count the unique models of valid ranges and lengths
+  before any cap, each left-out model once, in one file or the other. Distinct ranges of one
+  accession are all kept (`multi_range_accessions`: the accessions with several ranges in the
+  universe before any cap, and their models).
+- **Rank.** `global_rank` orders the models by `SHA256('20260809\t' + model_id)`, then model_id
+  (`ranking_seed`, `ranking_definition`).
+- **Cap.** With `--max-members-per-cluster K` each cluster keeps at most K models, those of its
+  representative first, then the others by global rank (`cluster_cap`; the outputs carry the
+  suffix `_k<K>`). `cluster_universe_size` counts the models of the cluster before the cap.
+
+The manifest also records the source files with their sha256 and download date, the universe
+fingerprint, the model and cluster counts (`model_count`, `unique_rep_id`...), the model length
+statistics (`model_length_statistics`) and the sha256 of every output (`files`).
 
 ## Batch lifecycle
 
@@ -157,7 +194,65 @@ models of the batches it is given: val/test against train with MMseqs2 (sequence
 their cluster to train) and Foldseek in TM-align mode (structural similarity, reported). Every
 val and test cluster gets a tier: `fold_novel` when no audited model has a structural hit
 `max(qtmscore, ttmscore) >= --fold-tm` (0.5) to an audited train model, `seq_novel` when one
-has, `unaudited` when none of its models was audited.
+has, `unaudited` when none of its models was audited. The rules:
+
+- **Assignment.** Over the whole universe and without structures, every cluster (`rep_id`) goes
+  whole to one split. The clusters are stratified by size (`size_bin`: the models of the cluster
+  in the universe, `cluster_universe_size`, in bins from 1, 2, 5, 11, 51, 201 and 1001),
+  representative length (`rep_length_bin`: `rep_length`, or the median `model_length` of the
+  cluster when it is null, in bins from 0, 100, 200, 400 and 800) and `is_dark`. Within a
+  stratum of n clusters ordered by `SHA256('<seed>\t' + rep_id)`, the cluster at position i
+  (from 0) takes u = (i + 0.5) / n and goes to val when u < f_val, to test when
+  u < f_val + f_test and to train otherwise: round(n x f) clusters of each split per stratum,
+  whatever the order of the input.
+- **Sequence leaks.** MMseqs2 `easy-search` of the val/test sequences (queries) against the
+  train sequences (targets), `residue_letters_1` of the training shards, keeps every hit with an
+  E-value of at most 1e-3. `fident` is identical residues / alignment length (`--seq-id-mode
+  0`), `qcov` and `tcov` the fractions of the query and of the target covered by the alignment.
+  A pair leaks when `fident >= --seq-id` (0.3) and `max(qcov, tcov) >= --seq-cov` (0.5): the
+  alignment covers at least that fraction of the query or of the target. Sequence leaks are
+  always enforced.
+- **Structural hits.** Foldseek `easy-search` in TM-align mode (`--alignment-type 1`, with the
+  default 3Di prefilter and `--max-seqs`) of the val/test structures (queries) against the train
+  structures (targets), the batch CIF files. `qtmscore` is the TM-score normalised by the query
+  (val/test model) length, `ttmscore` by the target (train model) length; the score of a pair is
+  `max(qtmscore, ttmscore)`, so a hit normalised by either length counts, and the pair is a
+  structural hit when its score is at least `--tm` (0.5). With `--structure-action report` (the
+  default) structural hits are measured and reported; with `enforce` they also move clusters,
+  like sequence leaks.
+- **Rounds.** Every val/test cluster with a model in an enforced pair moves whole to train.
+  Round 1 searches the val/test models against all train models; each later round searches the
+  remaining val/test models against the models moved in the previous round, with both tools,
+  until a round moves nothing (status `AUDITED`, `converged`) or `--max-rounds` rounds ran
+  (status `NOT_CONVERGED`, exit code 1). Only audited models are searched, and val is not
+  searched against test. `leakage_pairs.tsv` holds the pairs at or above the threshold of their
+  kind: the sequence leaks and structural hits of the rounds (`search` `prefilter`) and the
+  structural hits of the fold_novel check (`search` `exhaustive`, numbered after the last
+  round); `enforced` pairs moved their val/test cluster to train, the others are reported only.
+- **Measurement.** For every audited model whose cluster ends in val or test,
+  `model_split.parquet` records its best hits to the final train models over all rounds (round
+  1 against the initial train models, each later one against the models just moved, so the
+  measurement is complete when the audit converged). `struct_max_tm_to_train` is the highest
+  `max(qtmscore, ttmscore)` among its Foldseek alignments to train, with that alignment's
+  qtmscore (`struct_best_qtm`), ttmscore (`struct_best_ttm`), train model
+  (`struct_best_target`) and search (`struct_best_search`: `prefilter`, or `exhaustive` when the
+  fold_novel check found a higher score); `struct_hit_to_train` is `struct_max_tm_to_train >=
+  --tm`. `seq_max_id_to_train` is the highest `fident` among its MMseqs2 hits to train (E-value
+  <= 1e-3, any coverage; ties go to the larger `max(qcov, tcov)`), with that hit's
+  `seq_best_qcov`, `seq_best_tcov` and `seq_best_target`. They are null when the tool reported no
+  alignment to train (`struct_hit_to_train` is then false). Train models are not measured; a
+  multi-chain model takes its best chain.
+- **Tiers.** `val_tier` and `test_tier` of `cluster_split.parquet` come from the audited models
+  of each val and test cluster: `fold_novel` when none has `struct_max_tm_to_train >= --fold-tm`
+  (a model without any Foldseek alignment to train has no hit), `seq_novel` otherwise (separated
+  from train by cluster and by sequence, but structurally similar to a train model), `unaudited`
+  when none was audited; null for train clusters and with `--no-structure-audit`. The main tier
+  is val and test as a whole: whole clusters without a sequence leak to train, whose structural
+  similarity to train is measured (`report`) or, with `enforce`, without a structural hit found
+  by the rounds. The novel-fold tier is the fold_novel clusters of val and test; seq_novel
+  clusters belong to the main tier only, and unaudited ones were not checked. `tier_search` says
+  what a fold_novel or seq_novel tier rests on: `exhaustive` (the fold_novel check), `prefilter`
+  (the rounds alone) or `none` (there was no audited train model).
 
 "fold_novel" is only as strong as the search behind it:
 
@@ -179,19 +274,26 @@ has, `unaudited` when none of its models was audited.
   model without prefilter: `--exhaustive-search 1`, `-e inf` and `--max-seqs` set to the number
   of train models. Its hits join the measurement (`struct_best_search` `exhaustive`), the tiers
   and `leakage_pairs.tsv` (`search` `exhaustive`, never enforced, numbered after the last
-  round). `tier_search` says what each tier rests on: `exhaustive` for the clusters of that
-  check, `prefilter` for a seq_novel cluster found by the rounds. Its cost is candidate models x
-  audited train models TM-align alignments: trivial for a batch, but for very large audits
-  `--fold-novel-search prefilter` skips it (`tier_search` then `prefilter` for every tier); the
-  audit rounds themselves keep the prefilter.
+  round): with `--structure-action enforce`, a structural hit that only this check finds leaves
+  its cluster in val/test, as seq_novel. `tier_search` says what each tier rests on:
+  `exhaustive` for the clusters of that check, `prefilter` for a seq_novel cluster found by the
+  rounds. Its cost is candidate models x audited train models TM-align alignments: trivial for a
+  batch, but for very large audits `--fold-novel-search prefilter` skips it (`tier_search` then
+  `prefilter` for every tier); the audit rounds themselves keep the prefilter.
 - **Scores.** Foldseek's TM-align mode (`--tmalign-fast 1` by default) aligns whole models: low
   pLDDT tails lower the length-normalised TM-scores, so a hit can fall just under the threshold.
 - **Pairs not searched.** Val is not searched against test.
 
-The manifest states the same in `tiers.rule`, `tiers.sensitivity`,
-`audit.structure.fold_novel_check` (rule and arguments) and `tiers.fold_novel_check` (candidates,
-targets, hits and the clusters it moved to seq_novel), and counts the tiers by search in
-`tiers.searches`.
+`split_manifest.json` records the parameters and counts of these rules as data:
+`assignment` (seed, fractions, the lower bounds of the bins, number of strata),
+`audit.sequence` and `audit.structure` (thresholds, `action`, tool name, version and
+arguments; under `audit.structure.fold_novel_check` the search and arguments of the check),
+`audit.rounds` and the totals (`leak_pairs`, `leaking_models`, `moved_clusters`, `converged`),
+`audit.similarity` (per held-out split, the audited models and those with a structural hit to
+train), `counts` (clusters and models per split, `initial` and `final`) and `tiers`: `fold_tm`,
+`fold_novel_search`, the tier `counts`, `scope`, `provisional`, `train_coverage`,
+`tiers.fold_novel_check` (candidates, targets, hits and the clusters it moved to seq_novel) and
+`tiers.searches` (the tiers counted by search).
 
 ## Reproducible outputs
 
