@@ -32,10 +32,6 @@ from .config import sha256_file
 MEMBERSHIP_FILE = "1-AFDBClusters-repId_entryId_cluFlag_taxId.tsv"
 MEMBER_FLAG = 1
 KNOWN_FLAGS = {1, 2}
-MEMBERSHIP_RULE = (
-    "cluFlag = 1 rows of file 1 (clustered in AFDB clusters by Foldseek, "
-    "per the v6 documentation); exact duplicate rows dropped"
-)
 
 
 def member_files(tag: str) -> tuple[str, str, str]:
@@ -95,7 +91,6 @@ def nmem_audit(con) -> dict[str, Any]:
         ).fetchall()
     ]
     return {
-        "basis": "nMem of file 2 versus the cluFlag 1 rows of file 1, per gated cluster",
         "clusters": clusters,
         "nmem_sum": int(nmem_sum),
         "clusters_flag1_rows_ne_nmem": clusters - rows["equal"],
@@ -163,11 +158,9 @@ def expand_members(
               c.lca_tax_id AS cluster_lca_tax_id
             FROM membership_rows r JOIN clusters c ON r.rep_id = c.rep_id
             WHERE r.cluster_flag = {MEMBER_FLAG}""")
-        (member_count, pairs, entries, with_members, with_rep, null_tax, zero_tax) = con.execute(
+        (member_count, pairs, entries, with_members, with_rep) = con.execute(
             "SELECT count(*), count(DISTINCT (rep_id, entry_id)), count(DISTINCT entry_id), "
-            "count(DISTINCT rep_id), count(DISTINCT rep_id) FILTER (WHERE is_representative), "
-            "count(*) FILTER (WHERE member_tax_id IS NULL), "
-            "count(*) FILTER (WHERE member_tax_id = 0) FROM members"
+            "count(DISTINCT rep_id), count(DISTINCT rep_id) FILTER (WHERE is_representative) FROM members"
         ).fetchone()
         if pairs != member_count:
             raise RuntimeError(
@@ -189,9 +182,8 @@ def expand_members(
     source = dict(clusters_doc["source"])
     source["files"] = {**source["files"], "membership": record}
     summary = {
-        "schema_version": "afdb.production-member-summary.v1",
+        "schema_version": "afdb.production-member-summary.v2",
         "created_at": utc_now(),
-        "membership_rule": MEMBERSHIP_RULE,
         "source": source,
         "clusters_sha256": clusters_doc["files"]["clusters"]["sha256"],
         "cluster_flag_rows": {str(flag): int(count) for flag, count in flags.items()},
@@ -201,8 +193,6 @@ def expand_members(
         "clusters_with_members": with_members,
         "clusters_with_representative_member": with_rep,
         "ambiguous_entry_id_count": ambiguous,
-        "member_null_member_tax_id": null_tax,
-        "member_zero_member_tax_id": zero_tax,
         "nmem_audit": audit,
         "files": {
             "members": {"name": members_name, "sha256": sha256_file(members_path)},

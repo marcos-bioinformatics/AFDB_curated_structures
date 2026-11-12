@@ -182,30 +182,9 @@ UNIPROT_MODEL_ID = (
     "regexp_full_match(substr(model_id, length(accession) + 6), '[1-9][0-9]*'))"
 )
 UNIPROT_LIKE_MODEL_ID = "regexp_full_match(model_id, 'AF-[A-Z0-9]+-F[1-9][0-9]*')"
-MODEL_ID_CLASS_RULE = (
-    "only model_ids of the AFDB UniProt class AF-<accession>-F<n> (the model's own "
-    "accession, n >= 1), the models the AFDB Foldseek clusters were computed on. Every "
-    "other model that is not a same-range duplicate of a universe model is listed in the "
-    "model ID class exclusions TSV, with reason non_uniprot_model_id_class (another ID "
-    "scheme, such as AF-<number>) or model_id_accession_mismatch (AF-<other "
-    "accession>-F<n>)."
-)
 # One accession and residue range can carry several model_ids (in AFDB v6, an AF-<accession>-F1
 # model and AF-<number> ones of other model versions); the universe keeps one AF-<accession>-F<n>.
 RANGE_ORDER = "uniprot_model_id DESC, CAST(model_version AS BIGINT) DESC, model_id"
-SAME_RANGE_RULE = (
-    "one model per (accession, model_start, model_end) among the AF-<accession>-F<n> "
-    "models: the highest model_version, then the smallest model_id. The other models of "
-    "that range with an equal or lower model_version, whatever their ID class, are listed "
-    "in the same-range duplicates TSV with the kept model. Distinct ranges of an accession "
-    "are all kept (multi_range_accessions)."
-)
-CAP_RULE = (
-    "per cluster (rep_id), the models of its representative first, then the others by global "
-    f"rank SHA256('{RANKING_SEED}\\t' + model_id), model_id; at most max_members_per_cluster "
-    "models (null: all of them). cluster_universe_size counts the models of the cluster "
-    "before the cap."
-)
 
 
 def accession_scan(path: Path) -> str:
@@ -241,8 +220,9 @@ def materialize(
 ) -> dict[str, Any]:
     """Join the members in output_dir to accession_ids.csv and write the ranked universe.
 
-    With ``max_members_per_cluster`` K, each cluster keeps at most K models (CAP_RULE) and the
-    outputs carry the suffix _k<K>; by default every member is kept.
+    With ``max_members_per_cluster`` K, each cluster keeps at most K models, its representative's
+    first, then by global rank, and the outputs carry the suffix _k<K>; by default every member is
+    kept. docs/OPERATIONS.md ("Production universe") states the rules.
     """
     from .clusters import (
         cluster_files,
@@ -259,7 +239,7 @@ def materialize(
         utc_now,
     )
     from .config import sha256_file
-    from .members import MEMBERSHIP_RULE, ambiguous_entries, member_files
+    from .members import ambiguous_entries, member_files
 
     if not source_commit.strip():
         raise ValueError("source_commit must be non-empty")
@@ -323,9 +303,10 @@ def materialize(
                   FROM models)
             WHERE model_duplicate_rank = 1""")
         unique_rows = con.execute("SELECT count(*) FROM unique_models").fetchone()[0]
-        # Only AF-<accession>-F<n> models (MODEL_ID_CLASS_RULE), one per accession and residue range
-        # (SAME_RANGE_RULE). Every other model gets one outcome: a same-range duplicate of the kept
-        # model when that one has an equal or higher model_version, else a model ID class exclusion.
+        # Only AF-<accession>-F<n> models, one per accession and residue range (the highest
+        # model_version, then the smallest model_id). Every other model gets one outcome: a same-range
+        # duplicate of the kept model when that one has an equal or higher model_version, else a model
+        # ID class exclusion.
         window = f"(PARTITION BY accession, model_start, model_end ORDER BY {RANGE_ORDER})"
         con.execute(f"""CREATE TABLE range_ranked AS
             SELECT *, CASE WHEN range_rank = 1 AND uniprot_model_id THEN 'universe'
@@ -440,26 +421,10 @@ def materialize(
             """SELECT min(model_length), avg(model_length), median(model_length),
                  quantile_cont(model_length, 0.90), quantile_cont(model_length, 0.95),
                  quantile_cont(model_length, 0.99), max(model_length),
-                 count(DISTINCT entry_id), count(DISTINCT rep_id),
-                 avg(avg_plddt), median(avg_plddt), quantile_cont(avg_plddt, 0.95),
-                 min(rep_plddt), avg(rep_plddt), median(rep_plddt), quantile_cont(rep_plddt, 0.95)
+                 count(DISTINCT entry_id), count(DISTINCT rep_id)
                FROM ranked"""
         ).fetchone()
-        bins = con.execute(
-            "SELECT length_bin, count(*), count(*) / ?::DOUBLE, sum(model_length), "
-            "sum(model_length) / ?::DOUBLE FROM ranked GROUP BY length_bin ORDER BY min(model_length)",
-            [model_count, total_residues],
-        ).fetchall()
-        first = con.execute(
-            "SELECT global_rank, model_id FROM ranked ORDER BY global_rank LIMIT 10"
-        ).fetchall()
-        last = con.execute(
-            "SELECT global_rank, model_id FROM ranked ORDER BY global_rank DESC LIMIT 10"
-        ).fetchall()[::-1]
-        cluster_count, min_avg, null_lca, zero_lca = con.execute(
-            "SELECT count(*), min(avg_plddt), count(*) FILTER (WHERE lca_tax_id IS NULL), "
-            "count(*) FILTER (WHERE lca_tax_id = 0) FROM clusters"
-        ).fetchone()
+        cluster_count = con.execute("SELECT count(*) FROM clusters").fetchone()[0]
         member_count = con.execute("SELECT count(*) FROM members").fetchone()[0]
         ambiguous = con.execute("SELECT count(*) FROM ambiguous").fetchone()[0]
     files = {
@@ -471,13 +436,12 @@ def materialize(
         "model_id_class_exclusions": id_class_path,
     }
     manifest = {
-        "schema_version": "afdb.production-universe.manifest.v4",
+        "schema_version": "afdb.production-universe.manifest.v5",
         "created_at": utc_now(),
         "source_commit": source_commit,
         "sources": {"afdbclusters": members_doc["source"], "accession_ids": accession_record},
         "source_paths_are_provenance_only": True,
         "cluster_filter": gate.filter,
-        "membership_rule": MEMBERSHIP_RULE,
         "model_length_min": MODEL_LENGTH_MIN,
         "model_length_max": MODEL_LENGTH_MAX,
         "ranking_seed": int(RANKING_SEED),
@@ -485,7 +449,6 @@ def materialize(
         "universe": universe,
         "max_members_per_cluster": cap,
         "cluster_cap": {
-            "rule": CAP_RULE,
             "uncapped_model_count": uncapped_count,
             "uncapped_universe": uncapped,
             "clusters_over_cap": clusters_over_cap,
@@ -502,22 +465,17 @@ def materialize(
         "duplicate_model_id_count": model_rows - unique_rows,
         "conflicting_model_id_count": conflicting,
         "model_id_class": {
-            "rule": MODEL_ID_CLASS_RULE,
             "excluded_model_count": id_class_count,
             "excluded_by_reason": id_class_reasons,
-            "basis": "unique models of the valid ranges and lengths, before any cap; each excluded model "
-            "is counted once, here or in same_range_duplicates",
             "other_class_model_count": other_class_count,
             "other_class_in_same_range_duplicates": other_class_duplicates,
         },
         "same_range_duplicates": {
-            "rule": SAME_RANGE_RULE,
             "ranges_with_duplicates": duplicate_groups,
             "dropped_model_count": duplicate_count,
             "dropped_by_reason": reasons,
         },
         "multi_range_accessions": {
-            "basis": "accessions with several distinct residue ranges in the universe before any cap",
             "accession_count": multi_range_accessions,
             "model_count": multi_range_models,
         },
@@ -531,29 +489,9 @@ def materialize(
             "out_of_length_range_rows": out_of_range,
             "entries_with_models": entries_with_models,
         },
-        "taxonomy_counts": {
-            "cluster_null_lca_tax_id": null_lca,
-            "cluster_zero_lca_tax_id": zero_lca,
-            "member_null_member_tax_id": members_doc["member_null_member_tax_id"],
-            "member_zero_member_tax_id": members_doc["member_zero_member_tax_id"],
-        },
         "model_length_statistics": dict(
             zip(("min", "mean", "median", "p90", "p95", "p99", "max"), stats[0:7], strict=True)
         ),
-        "avg_plddt_statistics": {"min": min_avg, "mean": stats[9], "median": stats[10], "p95": stats[11]},
-        "rep_plddt_statistics": dict(zip(("min", "mean", "median", "p95"), stats[12:16], strict=True)),
-        "length_bins": [
-            {
-                "length_bin": row[0],
-                "models": row[1],
-                "fraction_models": row[2],
-                "total_residues": row[3],
-                "fraction_residues": row[4],
-            }
-            for row in bins
-        ],
-        "first_10": [{"global_rank": rank, "model_id": model_id} for rank, model_id in first],
-        "last_10": [{"global_rank": rank, "model_id": model_id} for rank, model_id in last],
         "files": {name: {"name": path.name, "sha256": sha256_file(path)} for name, path in files.items()},
     }
     publish_json(manifest_path, manifest)

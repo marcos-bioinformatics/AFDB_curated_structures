@@ -32,11 +32,6 @@ DEFAULT_GATE_TAG = "avgplddt_gt85"
 REQUIRED = ("rep_id", "is_dark", "n_members", "rep_length", "avg_length", "rep_plddt", "avg_plddt")
 # Upstream rewrote the cluFlag column of files 1 and 5 on this date; file 2 did not change.
 CLUFLAG_CORRECTION = "2026-08-10"
-CLUFLAG_NOTE = (
-    "AFDB clusters v6 corrected the cluFlag column of files 1 and 5 upstream on "
-    "2026-08-10 (file 2 unchanged); copies downloaded before then carry the "
-    "uncorrected flags."
-)
 
 
 def _number(value: float) -> str:
@@ -173,7 +168,6 @@ def release_provenance(source_dir: Path, downloaded_on: str, files: Mapping[str,
         "downloaded_on": downloaded_on,
         "cluflag_correction": {
             "date": CLUFLAG_CORRECTION,
-            "note": CLUFLAG_NOTE,
             "source_predates_correction": downloaded_on < CLUFLAG_CORRECTION,
         },
         "files": dict(files),
@@ -282,28 +276,24 @@ def select_clusters(
         missing = {name: count for name, count in zip(REQUIRED, nulls, strict=True) if count}
         if missing:
             raise RuntimeError(f"gated clusters with NULL required fields: {missing}")
-        count, member_sum, dark, min_rep, min_avg, null_lca, zero_lca = con.execute(
+        count, member_sum, dark, min_rep, min_avg = con.execute(
             "SELECT count(*), sum(n_members), count(*) FILTER (WHERE is_dark = 1), min(rep_plddt), "
-            "min(avg_plddt), count(*) FILTER (WHERE lca_tax_id IS NULL), "
-            "count(*) FILTER (WHERE lca_tax_id = 0) FROM clusters"
+            "min(avg_plddt) FROM clusters"
         ).fetchone()
         if not count:
             raise RuntimeError("the cluster gate kept no cluster")
         copy_parquet(con, "SELECT * FROM clusters ORDER BY rep_id", clusters_path)
     summary = {
-        "schema_version": "afdb.production-cluster-summary.v2",
+        "schema_version": "afdb.production-cluster-summary.v3",
         "created_at": utc_now(),
         "filter": gate.filter,
         "source": release_provenance(source_dir, downloaded_on, {"summary": record}),
         "source_cluster_count": total,
         "cluster_count": count,
-        "unique_rep_id": count,
         "dark_cluster_count": dark,
         "n_members_sum": member_sum,
         "min_rep_plddt": min_rep,
         "min_avg_plddt": min_avg,
-        "null_lca_tax_id": null_lca,
-        "zero_lca_tax_id": zero_lca,
         "files": {"clusters": {"name": clusters_name, "sha256": sha256_file(clusters_path)}},
     }
     publish_json(summary_path, summary)

@@ -3,6 +3,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import re
 from pathlib import Path
 
 import pyarrow.parquet as pq
@@ -163,7 +164,7 @@ def test_cluster_gate_is_strict(tmp_path: Path) -> None:
     summary = select_clusters(release(tmp_path / "release"), output, downloaded_on="2026-10-30")
     assert [row["rep_id"] for row in read(output / CLUSTERS)] == ["R1", "R4", "R5"]
     assert (summary["source_cluster_count"], summary["cluster_count"]) == (5, 3)
-    assert (summary["null_lca_tax_id"], summary["zero_lca_tax_id"]) == (1, 1)
+    assert (summary["dark_cluster_count"], summary["n_members_sum"]) == (1, 10)
     assert summary["filter"] == {"rep_plddt": ">90", "avg_plddt": ">85"}
 
 
@@ -444,6 +445,23 @@ def test_provenance_records_the_release(tmp_path: Path) -> None:
     assert manifest["sources"]["accession_ids"]["sha256"] == sha256_file(source / "accession_ids.csv")
     for item in manifest["files"].values():
         assert sha256_file(output / item["name"]) == item["sha256"]
+    # Data only: the rules are stated in docs/OPERATIONS.md, not in the manifest or the summaries.
+    summaries = [json.loads(path.read_text()) for path in sorted(output.glob("*_summary.json"))]
+    assert len(summaries) == 2 and not prose([manifest, *summaries])
+
+
+def prose(node) -> list[str]:
+    """The string values of a JSON document that read as sentences (more than five words)."""
+    if isinstance(node, dict):
+        node = list(node.values())
+    if isinstance(node, list):
+        return [text for value in node for text in prose(value)]
+    words = (
+        [word for word in node.split() if re.fullmatch(r"[a-z]+[,.;:]?", word)]
+        if isinstance(node, str)
+        else []
+    )
+    return [node] if len(words) > 5 else []
 
 
 def test_stages_check_their_inputs(tmp_path: Path) -> None:
@@ -646,15 +664,12 @@ def test_same_range_duplicates_keep_one_uniprot_model_per_range(tmp_path: Path) 
         )
     manifest = manifest_of(output)
     assert manifest["universe"] == BASELINE_UNIVERSE
-    assert manifest["same_range_duplicates"] | {"rule": None} == {
-        "rule": None,
+    assert manifest["same_range_duplicates"] == {
         "ranges_with_duplicates": 2,
         "dropped_model_count": 4,
         "dropped_by_reason": {"older_model_version": 3, "same_model_version": 1},
     }
-    assert manifest["model_id_class"] | {"rule": None, "basis": None} == {
-        "rule": None,
-        "basis": None,
+    assert manifest["model_id_class"] == {
         "excluded_model_count": 1,
         "excluded_by_reason": {"non_uniprot_model_id_class": 1, "model_id_accession_mismatch": 0},
         "other_class_model_count": 4,
@@ -725,11 +740,7 @@ def test_only_uniprot_model_ids_enter_the_universe(tmp_path: Path) -> None:
         manifest["model_id_class"]["other_class_model_count"],
         manifest["model_id_class"]["other_class_in_same_range_duplicates"],
     ) == (4, 1)
-    assert manifest["multi_range_accessions"] | {"basis": None} == {
-        "basis": None,
-        "accession_count": 2,
-        "model_count": 4,
-    }
+    assert manifest["multi_range_accessions"] == {"accession_count": 2, "model_count": 4}
     assert manifest["accession_join"]["entries_with_models"] == 4
     # A capped universe audits the same exclusions, made before the cap.
     for full, capped in zip(
