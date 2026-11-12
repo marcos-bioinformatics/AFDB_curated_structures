@@ -12,6 +12,7 @@ from __future__ import annotations
 import gzip
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -112,6 +113,20 @@ def _batch(
         },
     )
     return root
+
+
+def prose(node) -> list[str]:
+    """The string values of a JSON document that read as sentences (more than five words)."""
+    if isinstance(node, dict):
+        node = list(node.values())
+    if isinstance(node, list):
+        return [text for value in node for text in prose(value)]
+    words = (
+        [word for word in node.split() if re.fullmatch(r"[a-z]+[,.;:]?", word)]
+        if isinstance(node, str)
+        else []
+    )
+    return [node] if len(words) > 5 else []
 
 
 RAW = {"sequence": ["identity", "qcov", "tcov"], "structure": ["qtmscore", "ttmscore"]}
@@ -659,15 +674,17 @@ def test_report_mode_moves_only_sequence_leaks_and_measures_structure(tmp_path: 
     assert clusters.tier_audited_train_fraction[held].eq(round(4 / 22, 10)).all()
     assert clusters[~held][split.TIER_CONTEXT_COLUMNS].isna().all().all()
 
-    # Manifest: both tiers, their criteria, normalisations and counts, and the similarity summary.
-    assert manifest["schema_version"] == "afdb.split.manifest.v3"
+    # Manifest: the parameters and counts of both tiers and of the similarity, as data; the rules
+    # are stated in docs/OPERATIONS.md.
+    assert manifest["schema_version"] == "afdb.split.manifest.v4"
+    assert not prose(manifest)
     tiers = manifest["tiers"]
-    assert (
-        tiers["rule"] == split.TIER_RULE and tiers["fold_tm"] == 0.5 and tiers["values"] == list(split.TIERS)
-    )
-    assert tiers["tm_score"] == "max(qtmscore, ttmscore)" and "not enforced" in tiers["main"]
-    assert tiers["qtmscore"] == split.NORMALISATIONS["qtmscore"] and "fold_novel" in tiers["novel_fold"]
-    assert tiers["sensitivity"] == split.TIER_SENSITIVITY and tiers["fold_novel_search"] == "exhaustive"
+    assert {key: tiers[key] for key in ("fold_novel_search", "fold_tm", "tm_score", "values")} == {
+        "fold_novel_search": "exhaustive",
+        "fold_tm": 0.5,
+        "tm_score": "max(qtmscore, ttmscore)",
+        "values": list(split.TIERS),
+    }
     assert (tiers["scope"], tiers["provisional"]) == ("audited_batches", True)
     assert tiers["train_coverage"] == {
         "audited_train_models": 4,
@@ -708,28 +725,11 @@ def test_report_mode_moves_only_sequence_leaks_and_measures_structure(tmp_path: 
             "audited_models": {"fold_novel": 2, "seq_novel": 0},
         },
     }
-    assert (
-        audit["sequence"]["fident"] == split.NORMALISATIONS["fident"]
-        and audit["sequence"]["action"] == "enforce"
-    )
-    assert audit["structure"]["ttmscore"] == split.NORMALISATIONS["ttmscore"]
-    similarity = audit["similarity"]
-    assert similarity["rule"] == split.MEASUREMENT_RULE and similarity["complete"]
-    assert similarity["val"]["models"] == 5 and similarity["val"]["struct_hit_to_train"] == 1
-    assert similarity["val"]["struct_max_tm_to_train"]["no_hit"] == 2
-    assert similarity["val"]["struct_max_tm_to_train"]["quantiles"] == {
-        "min": 0.4,
-        "q25": 0.44,
-        "median": 0.48,
-        "q75": 0.55,
-        "max": 0.62,
+    assert (audit["sequence"]["identity"], audit["sequence"]["action"]) == ("fident", "enforce")
+    assert audit["similarity"] == {
+        "val": {"models": 5, "struct_hit_to_train": 1},
+        "test": {"models": 2, "struct_hit_to_train": 0},
     }
-    assert {k: v for k, v in similarity["val"]["struct_max_tm_to_train"]["histogram"].items() if v} == {
-        "[0.4, 0.5)": 2,
-        "[0.6, 0.7)": 1,
-    }
-    assert similarity["test"]["seq_max_id_to_train"]["histogram"]["[0, 0.3)"] == 1
-    assert similarity["test"]["struct_max_tm_to_train"]["quantiles"]["max"] == 0.47
 
     # A lower --fold-tm makes W and X seq_novel; struct_hit_to_train still follows --tm.
     assert cli.main(_audit_command(universe, tmp_path / "fold045", batches, "--fold-tm", "0.45")) == 0
@@ -798,7 +798,10 @@ def test_enforce_mode_moves_structural_hits_like_before(tmp_path: Path, monkeypa
     assert pairs.enforced.all()
     assert manifest["outputs"]["leakage_pairs.tsv"] == sha256_file(out / "leakage_pairs.tsv")
     # What stays in val/test has no structural hit to train; the tiers are computed all the same.
-    assert "enforced: no structural hit" in manifest["tiers"]["main"]
+    assert manifest["audit"]["similarity"] == {
+        "val": {"models": 3, "struct_hit_to_train": 0},
+        "test": {"models": 0, "struct_hit_to_train": 0},
+    }
     assert models[models.split == "val"].struct_hit_to_train.eq(False).all()
     assert models.set_index("model_id").struct_max_tm_to_train[ids["Wa"]] == 0.48
     assert clusters.loc[ids["W"], "val_tier"] == "fold_novel"
@@ -971,7 +974,7 @@ def test_missing_tools_are_clear_errors_unless_disabled(tmp_path: Path, monkeypa
     assert manifest["audit"]["structure"] == {"enabled": False} and manifest["tiers"] == {"enabled": False}
     assert manifest["audit"]["sequence"]["version"] == "18.fake"
     assert manifest["audit"]["leak_pairs"] == {"sequence": 0, "structure": 0}
-    assert manifest["audit"]["similarity"]["test"]["struct_max_tm_to_train"] is None
+    assert manifest["audit"]["similarity"]["test"]["struct_hit_to_train"] is None
     models = pd.read_parquet(tmp_path / "c/model_split.parquet")
     assert (
         models[["struct_max_tm_to_train", "struct_hit_to_train", "val_tier", "test_tier"]].isna().all().all()

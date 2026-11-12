@@ -1,15 +1,16 @@
 """Two-tier train/val/test split by Foldseek cluster, sequence-enforced, with a novel-fold tier.
 
 Assignment, over the whole universe and without structures: every cluster (rep_id) goes whole
-to train, val or test (ASSIGNMENT_RULE). Audit, over the active models of COMPLETE batches: the
-val/test models are searched against the train models with MMseqs2 (SEQUENCE_RULE) and
-Foldseek (STRUCTURE_RULE). Main tier: every val/test cluster with a sequence leak moves to train
-until a round moves nothing (RESOLUTION_RULE); structural similarity to train is measured per
-model and reported (MEASUREMENT_RULE), and only enforced like sequence with
+to train, val or test (assign_clusters). Audit, over the active models of COMPLETE batches: the
+val/test models are searched against the train models with MMseqs2 (sequence_search) and
+Foldseek (structure_search). Main tier: every val/test cluster with a sequence leak moves to train
+until a round moves nothing (resolve_leaks); structural similarity to train is measured per
+model and reported (similarity_to_train), and only enforced like sequence with
 structure_action="enforce". Second tier: every val and test cluster is fold_novel, seq_novel or
-unaudited by its structural similarity to train (TIER_RULE); the fold_novel candidates are
-checked without Foldseek's prefilter (FOLD_NOVEL_CHECK_RULE), and the tiers are provisional unless
-every active train model of the dataset was audited (train_coverage, TIER_SENSITIVITY).
+unaudited by its structural similarity to train (assign_tiers); the fold_novel candidates are
+checked without Foldseek's prefilter (check_fold_novel), and the tiers are provisional unless
+every active train model of the dataset was audited (train_coverage). docs/OPERATIONS.md ("Split
+tiers and their sensitivity") states the rules; the manifest records their parameters and counts.
 """
 
 from __future__ import annotations
@@ -40,7 +41,8 @@ from .download import raw_path
 from .universe import UNIVERSE_KEY, _fingerprint, universe_fingerprint
 
 # v3: assignment.rep_length_bins (was length_bins), the bins of the representative length.
-SCHEMA_VERSION = "afdb.split.manifest.v3"
+# v4: data only, the rules are in docs/OPERATIONS.md; audit.similarity keeps the counts.
+SCHEMA_VERSION = "afdb.split.manifest.v4"
 SPLITS = ("train", "val", "test")
 HELD_OUT = ("val", "test")
 DEFAULT_FRACTIONS = (0.90, 0.05, 0.05)
@@ -55,8 +57,6 @@ TIERS = ("fold_novel", "seq_novel", "unaudited")
 # Lower bounds of the strata bins: models of the cluster in the universe, representative length.
 SIZE_BINS = (1, 2, 5, 11, 51, 201, 1001)
 REP_LENGTH_BINS = (0, 100, 200, 400, 800)
-# Histogram edges of the similarity summaries (TM-score, identity) in the manifest.
-SUMMARY_EDGES = (0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9)
 UNIVERSE_COLUMNS = ("model_id", "rep_id", "cluster_universe_size", "rep_length", "model_length", "is_dark")
 # MMseqs2: sensitive search, significant hits only, exact identity and coverage (backtrace).
 # No --min-seq-id: every significant hit is kept to measure the closest one, the leak rule is
@@ -85,101 +85,8 @@ MOVED_COLUMNS += ["example_query", "example_target", "example_kind", "example_sc
 SIMILARITY_COLUMNS = ["seq_max_id_to_train", "seq_best_qcov", "seq_best_tcov", "seq_best_target"]
 SIMILARITY_COLUMNS += ["struct_max_tm_to_train", "struct_best_qtm", "struct_best_ttm", "struct_best_target"]
 SIMILARITY_COLUMNS += ["struct_best_search", "struct_hit_to_train"]
-# Columns of cluster_split.parquet on the val and test clusters (TIER_RULE, run_split).
+# Columns of cluster_split.parquet on the val and test clusters (tier_context, run_split).
 TIER_CONTEXT_COLUMNS = ["tier_search", "tier_scope", "tier_provisional", "tier_audited_train_fraction"]
-NORMALISATIONS = {
-    "fident": "identical residues / alignment length (MMseqs2 --seq-id-mode 0)",
-    "qcov": "fraction of the query (val/test) sequence covered by the alignment",
-    "tcov": "fraction of the target (train) sequence covered by the alignment",
-    "qtmscore": "TM-score normalised by the query (val/test model) length",
-    "ttmscore": "TM-score normalised by the target (train model) length",
-}
-
-ASSIGNMENT_RULE = (
-    "every Foldseek cluster (rep_id) goes whole to one split. Strata: cluster size bin (size_bin: "
-    "models of the cluster in the universe, cluster_universe_size), representative length bin "
-    "(rep_length_bin: rep_length, the median model_length when null) and is_dark. Within a "
-    "stratum of n clusters ordered by SHA256('<seed>\\t' + rep_id), position i (0-based) takes "
-    "u = (i + 0.5) / n and goes to val when u < f_val, to test when u < f_val + f_test, else to "
-    "train: round(n * f) clusters of each split per stratum, whatever the order of the input."
-)
-SEQUENCE_RULE = (
-    "MMseqs2 easy-search of the val/test sequences (queries) against the train sequences "
-    "(targets), residue_letters_1 of the training shards, every hit with E-value <= 1e-3. A pair "
-    "leaks when fident (identical residues / alignment length) >= seq_id and max(qcov, tcov) >= "
-    "seq_cov: the alignment covers at least seq_cov of the query or of the target. Sequence "
-    "leaks are always enforced."
-)
-STRUCTURE_RULE = (
-    "Foldseek easy-search in TM-align mode (--alignment-type 1, default 3Di prefilter and "
-    "--max-seqs) of the val/test structures (queries) against the train structures (targets), the "
-    "batch CIFs. The score of a pair is max(qtmscore, ttmscore): the TM-score normalised by the "
-    "query or by the target length, whichever is larger; the pair is a structural hit when its "
-    "score >= tm. Structural hits of the rounds are measured and reported (structure_action "
-    "report) or also enforced like sequence leaks (structure_action enforce)."
-)
-FOLD_NOVEL_CHECK_RULE = (
-    "after the rounds, the audited models of every val/test cluster that the rounds leave without "
-    "a structural hit >= fold_tm (the fold_novel candidates) are aligned with every audited train "
-    "model by Foldseek in TM-align mode without prefilter (--exhaustive-search 1, -e inf, "
-    "--max-seqs = number of train models), so that 'no hit' is not a prefilter artefact. Its "
-    "alignments join the measurement (search exhaustive in leakage_pairs.tsv and "
-    "struct_best_search) and the tiers; they are never enforced, so with structure_action enforce "
-    "a structural hit that only this check finds stays in val/test, as seq_novel."
-)
-RESOLUTION_RULE = (
-    "every val/test cluster with a model in an enforced pair (a sequence leak; a structural hit "
-    "too with structure_action enforce) moves whole to train. Round 1 searches the val/test models "
-    "against all train models; each later round searches the remaining val/test models against "
-    "the models moved in the previous round, with both tools, until a round moves nothing "
-    "(converged) or max_rounds rounds ran. Only audited models are searched; val against test is "
-    "not audited."
-)
-MEASUREMENT_RULE = (
-    "for every audited model whose cluster ends in val or test, its best hits to the final train "
-    "models over all rounds (round 1 against the initial train models, each later round against "
-    "the models just moved; complete when the audit converged). struct_max_tm_to_train: the "
-    "highest max(qtmscore, ttmscore) among its Foldseek alignments to train, with that alignment's "
-    "qtmscore (struct_best_qtm, normalised by the val/test model length), ttmscore "
-    "(struct_best_ttm, normalised by the train model length), train model (struct_best_target) "
-    "and search (struct_best_search: prefilter, the rounds, or exhaustive, the fold_novel check "
-    "when it found a higher score); struct_hit_to_train: struct_max_tm_to_train >= tm. "
-    "seq_max_id_to_train: the highest fident among its MMseqs2 hits to train (E-value <= 1e-3, "
-    "any coverage; ties go to the larger max(qcov, tcov)), with that hit's qcov (seq_best_qcov), "
-    "tcov (seq_best_tcov) and train model (seq_best_target). Null when the tool reported no "
-    "alignment to train (struct_hit_to_train is then false); train models are not measured. A "
-    "multi-chain model takes its best chain."
-)
-TIER_RULE = (
-    "val_tier and test_tier of every val and test cluster, from its audited models: fold_novel "
-    "when none has struct_max_tm_to_train >= fold_tm (the same max(qtmscore, ttmscore), so a hit "
-    "normalised by either length counts: strict novelty; a model without any Foldseek alignment "
-    "to train has no hit); seq_novel otherwise, i.e. separated from train by cluster and by "
-    "sequence but structurally similar to a train model; unaudited when no model of the cluster "
-    "was audited. Null for train clusters and when the structure audit is disabled. "
-    "tier_search: the search a fold_novel or seq_novel tier rests on (exhaustive: the fold_novel "
-    "check; prefilter: the rounds alone; none: there was no audited train model). Every tier is "
-    "relative to the audited train models only: tier_scope is dataset when every active model of "
-    "the dataset manifest was audited, otherwise audited_batches and tier_provisional is true; "
-    "tier_audited_train_fraction is the fraction of the train models of the reference (the "
-    "dataset, or the universe without a complete dataset) that the audit searched."
-)
-TIER_SENSITIVITY = (
-    "fold_novel means that no alignment with max(qtmscore, ttmscore) >= fold_tm was found to an "
-    "audited train model. Its sensitivity depends on: (1) coverage: train models outside the "
-    "audited batches are never searched (train_coverage; provisional tiers); (2) the search: the "
-    "rounds use Foldseek's 3Di prefilter, which can miss pairs with a TM-score >= 0.5, so the "
-    "fold_novel candidates are checked without prefilter (fold_novel_check) unless "
-    "fold_novel_search is prefilter; (3) the scores: Foldseek's TM-align mode (--tmalign-fast 1) "
-    "on whole models, whose low-pLDDT tails lower the length-normalised TM-scores; (4) val is not "
-    "searched against test."
-)
-PAIRS_NOTE = (
-    "leakage_pairs.tsv and leak_pairs: the pairs at or above the threshold of their kind found in "
-    "any round (sequence leaks, structural hits; search prefilter) or by the fold_novel check "
-    "(structural hits; search exhaustive, round after the last audit round); enforced pairs moved "
-    "their val/test cluster to train, the others are reported only."
-)
 
 Search = Callable[[pd.DataFrame, pd.DataFrame, int], pd.DataFrame]
 
@@ -390,14 +297,14 @@ def _concat(frames: list[pd.DataFrame], columns: list[str]) -> pd.DataFrame:
 
 def sequence_hits(hits: pd.DataFrame, *, seq_id: float, seq_cov: float) -> pd.DataFrame:
     """MMseqs2 rows (query, target, identity, qcov, tcov) -> one row per pair, with score
-    (identity) and leak: fident >= seq_id and max(qcov, tcov) >= seq_cov (SEQUENCE_RULE)."""
+    (identity) and leak: fident >= seq_id and max(qcov, tcov) >= seq_cov."""
     leak = (hits.identity >= seq_id) & (np.maximum(hits.qcov, hits.tcov) >= seq_cov)
     return _best(hits.assign(score=hits.identity, leak=leak))
 
 
 def structure_hits(hits: pd.DataFrame, *, tm: float) -> pd.DataFrame:
     """Foldseek rows (query, target, qtmscore, ttmscore) -> one row per pair, with score
-    (max(qtmscore, ttmscore)) and leak: a structural hit, score >= tm (STRUCTURE_RULE)."""
+    (max(qtmscore, ttmscore)) and leak: a structural hit, score >= tm."""
     score = np.maximum(hits.qtmscore, hits.ttmscore)
     return _best(hits.assign(score=score, leak=score >= tm))
 
@@ -468,8 +375,7 @@ def resolve_leaks(
     *,
     enforce: Collection[str],
 ) -> dict[str, Any]:
-    """Move val/test clusters with an enforced leak to train until a round moves nothing
-    (RESOLUTION_RULE).
+    """Move val/test clusters with an enforced leak to train until a round moves nothing.
 
     `models` holds model_id and rep_id plus what the searches read; `splits` (rep_id -> split)
     is updated in place. A search returns its hits of val/test queries against train targets,
@@ -579,10 +485,10 @@ def check_fold_novel(
     search: Callable[[pd.DataFrame, pd.DataFrame], pd.DataFrame],
     fold_tm: float,
 ) -> dict[str, Any]:
-    """The fold_novel check (FOLD_NOVEL_CHECK_RULE): `search` (exhaustive) of the candidates of
-    fold_novel_candidates against every train model; its alignments are added to the hits and
-    pairs of `result` (search exhaustive, never enforced, round after the last one). Returns
-    the summary for the manifest, with the rep_ids searched ("clusters")."""
+    """The fold_novel check: `search` (exhaustive) of the candidates of fold_novel_candidates
+    against every train model; its alignments are added to the hits and pairs of `result`
+    (search exhaustive, never enforced, round after the last one). Returns the summary for the
+    manifest, with the rep_ids searched ("clusters")."""
     started = time.monotonic()
     candidates = fold_novel_candidates(models, splits, result["hits"], fold_tm)
     targets = models[models.rep_id.map(splits) == "train"]
@@ -632,8 +538,8 @@ def check_fold_novel(
 def similarity_to_train(
     models: pd.DataFrame, splits: dict[str, str], hits: pd.DataFrame, *, tm: float, structure: bool
 ) -> pd.DataFrame:
-    """The best hits to train of every audited model of a val/test cluster, by model_id
-    (MEASUREMENT_RULE); `hits` are those of resolve_leaks."""
+    """The best hits to train of every audited model of a val/test cluster, by model_id;
+    `hits` are those of resolve_leaks."""
     held = pd.Index(models.model_id[models.rep_id.map(splits).isin(HELD_OUT)], name="model_id")
     hits = hits.loc[hits["query"].isin(held)]
     # A model moved to train never comes back: the targets of the remaining queries are train.
@@ -677,7 +583,7 @@ def similarity_to_train(
 def assign_tiers(clusters: pd.DataFrame, models: pd.DataFrame, fold_tm: float) -> pd.DataFrame:
     """Clusters (rep_id, split, audited) and audited models (rep_id, struct_max_tm_to_train) ->
     per cluster the max struct_max_tm_to_train of its audited models (val/test clusters only),
-    val_tier and test_tier (TIER_RULE), in the order of `clusters`."""
+    val_tier and test_tier, in the order of `clusters`."""
     best = models.groupby("rep_id").struct_max_tm_to_train.max()
     held = clusters.split.isin(HELD_OUT)
     out = pd.DataFrame(
@@ -748,7 +654,7 @@ def train_coverage(
 def tier_context(
     clusters: pd.DataFrame, coverage: dict[str, Any], checked: Collection[str], searched: bool
 ) -> dict[str, pd.Series]:
-    """TIER_CONTEXT_COLUMNS of every cluster with a tier (TIER_RULE): the search a fold_novel or
+    """TIER_CONTEXT_COLUMNS of every cluster with a tier: the search a fold_novel or
     seq_novel tier rests on (exhaustive for the clusters of the fold_novel check, else prefilter,
     none when there was no train model to search), the scope, provisional and the audited
     fraction of the reference train set; null for the other clusters."""
@@ -778,27 +684,6 @@ def _counts(frame: pd.DataFrame, column: str, weight: str | None = None) -> dict
 
 def _before_after(frame: pd.DataFrame, weight: str | None = None) -> dict[str, dict[str, int]]:
     return {"initial": _counts(frame, "initial_split", weight), "final": _counts(frame, "split", weight)}
-
-
-def _summary(values: pd.Series) -> dict[str, Any]:
-    """Models, models without a hit, quantiles and histogram (SUMMARY_EDGES) of a similarity."""
-    present = values.dropna().astype(float)
-    labels = [
-        f"[0, {SUMMARY_EDGES[0]})",
-        *(f"[{low}, {high})" for low, high in zip(SUMMARY_EDGES, SUMMARY_EDGES[1:], strict=False)),
-        f"[{SUMMARY_EDGES[-1]}, 1]",
-    ]
-    index = np.searchsorted(SUMMARY_EDGES, present.to_numpy(), side="right")
-    quantiles = {
-        name: round(float(present.quantile(q)), 4)
-        for name, q in (("min", 0.0), ("q25", 0.25), ("median", 0.5), ("q75", 0.75), ("max", 1.0))
-    }
-    return {
-        "models": len(values),
-        "no_hit": int(values.isna().sum()),
-        "quantiles": quantiles if len(present) else None,
-        "histogram": {label: int((index == i).sum()) for i, label in enumerate(labels)},
-    }
 
 
 def _tier_counts(clusters: pd.DataFrame, models: pd.DataFrame, column: str) -> dict[str, dict[str, int]]:
@@ -914,7 +799,6 @@ def run_split(
             "models": int(clusters.n_models.sum()),
         },
         "assignment": {
-            "rule": ASSIGNMENT_RULE,
             "seed": seed,
             "fractions": dict(zip(SPLITS, fractions, strict=True)),
             "size_bins": list(SIZE_BINS),
@@ -948,27 +832,22 @@ def run_split(
             "models_in_several_batches": int(repeated),
             "models_not_in_universe_mapped_by_rep_id": int((~models.in_universe).sum()),
             "sequence": {
-                "rule": SEQUENCE_RULE,
                 "action": "enforce",
                 "seq_id": seq_id,
                 "seq_cov": seq_cov,
                 "identity": "fident",
                 "coverage": "max(qcov, tcov)",
-                **{key: NORMALISATIONS[key] for key in ("fident", "qcov", "tcov")},
                 **_tool_record(tools["sequence"]),
                 "arguments": list(MMSEQS_ARGS),
             },
             "structure": (
                 {
-                    "rule": STRUCTURE_RULE,
                     "action": structure_action,
                     "tm": tm,
                     "tm_score": "max(qtmscore, ttmscore)",
-                    **{key: NORMALISATIONS[key] for key in ("qtmscore", "ttmscore")},
                     **_tool_record(tools["structure"]),
                     "arguments": list(FOLDSEEK_ARGS),
                     "fold_novel_check": {
-                        "rule": FOLD_NOVEL_CHECK_RULE,
                         "search": fold_novel_search,
                         "arguments": (
                             [*FOLDSEEK_EXHAUSTIVE_ARGS, "--max-seqs", "<number of train models>"]
@@ -980,37 +859,15 @@ def run_split(
                 if structure_audit
                 else {"enabled": False}
             ),
-            "resolution": RESOLUTION_RULE,
             "enforced": list(enforce),
-            "pairs": PAIRS_NOTE,
             "max_rounds": max_rounds,
             "threads": threads,
         }
-        structure_note = (
-            "not enforced: measured per model (struct_max_tm_to_train, struct_hit_to_train)"
-            if structure_action == "report"
-            else "enforced: no structural hit to train at tm found by the rounds either (the fold_novel "
-            "check reports, without enforcing, the ones only it finds)"
-        )
         document["tiers"] = (
             {
-                "main": (
-                    "val and test as a whole (counts): whole Foldseek clusters, no sequence leak to train "
-                    f"(enforced); structural similarity to train {structure_note}"
-                ),
-                "novel_fold": (
-                    "the fold_novel clusters of test (test_tier) and of val (val_tier): no audited "
-                    "model with a structural hit at fold_tm to an audited train model; seq_novel "
-                    "clusters are in the main tier only, unaudited ones were not checked. Relative to "
-                    "the audited train models only: final for the dataset when scope is dataset, "
-                    "provisional otherwise (train_coverage)"
-                ),
-                "rule": TIER_RULE,
-                "sensitivity": TIER_SENSITIVITY,
                 "fold_novel_search": fold_novel_search,
                 "fold_tm": fold_tm,
                 "tm_score": "max(qtmscore, ttmscore)",
-                **{key: NORMALISATIONS[key] for key in ("qtmscore", "ttmscore")},
                 "values": list(TIERS),
             }
             if structure_audit
@@ -1101,26 +958,17 @@ def run_split(
                 },
                 "moved_clusters": len(result["moved"]),
                 "moved_models": int(models.rep_id.isin(result["moved"].rep_id).sum()),
+                # Audited val/test models and those with a structural hit to train (model_split.parquet).
                 "similarity": {
-                    "rule": MEASUREMENT_RULE,
-                    "complete": result["converged"],
-                    **{
-                        name: {
-                            "models": int((models.split == name).sum()),
-                            "struct_hit_to_train": (
-                                int(models.struct_hit_to_train[models.split == name].sum())
-                                if structure_audit
-                                else None
-                            ),
-                            "struct_max_tm_to_train": (
-                                _summary(models.struct_max_tm_to_train[models.split == name])
-                                if structure_audit
-                                else None
-                            ),
-                            "seq_max_id_to_train": _summary(models.seq_max_id_to_train[models.split == name]),
-                        }
-                        for name in HELD_OUT
-                    },
+                    name: {
+                        "models": int((models.split == name).sum()),
+                        "struct_hit_to_train": (
+                            int(models.struct_hit_to_train[models.split == name].sum())
+                            if structure_audit
+                            else None
+                        ),
+                    }
+                    for name in HELD_OUT
                 },
             }
         )
