@@ -134,9 +134,8 @@ def _workspace(tmp_path: Path) -> tuple[Path, Path, dict[str, Path]]:
     document = yaml.safe_load(config.read_text())
     document["parallel"]["default_max_workers_laptop"] = 1
     document["parallel"]["models_per_output_shard"] = 2
-    # Keys of older configs still load; models_per_batch no longer sizes the shards.
+    # models_per_batch no longer sizes the shards.
     document["parallel"]["models_per_batch"] = 1
-    document["benchmark"] = {"models": 5, "seed": 20260809, "schema_inventory_models": 5}
     config.write_text(yaml.safe_dump(document, sort_keys=False))
     return root, config, cifs
 

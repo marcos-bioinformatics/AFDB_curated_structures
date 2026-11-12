@@ -82,7 +82,6 @@ def _stream(tmp_path: Path, script, log, clock, throttle=None) -> dict:
                 direct_version_pinned_url(MODELS[0], 6),
                 tmp_path / "model.cif",
                 CFG,
-                "direct",
                 throttle,
             )
 
@@ -294,24 +293,3 @@ def test_storage_shard_characters_must_be_two(tmp_path: Path, monkeypatch, clock
     assert cli.main(["step3", "download-cif", "--config", str(config)]) == 2
     assert "storage.shard_characters must be 2" in capsys.readouterr().err
     assert log == [] and not (config.parents[1] / "data/parquet/step3_download_manifest.parquet").exists()
-
-
-def test_keys_without_effect_load_with_one_warning(tmp_path: Path, monkeypatch, clock, capsys) -> None:
-    log = []
-    config = _workspace(tmp_path, monkeypatch, {}, log, clock)
-
-    def legacy(document: dict) -> None:
-        # Keys that the download writer of earlier versions wrote and the downloader never read.
-        document["scope"] = "all"
-        document["direct_download"]["follow_redirects"] = True
-        document["storage"]["fsync_final_file"] = True
-
-    _edit(config, legacy)
-    capsys.readouterr()
-    assert cli.main(["step3", "download-cif", "--config", str(config)]) == 0
-    warnings = [line for line in capsys.readouterr().err.splitlines() if line.startswith("warning:")]
-    # _workspace also sets the obsolete top-level minimum_free_disk_gb.
-    assert warnings == [
-        f"warning: {config.resolve()}: keys without effect, ignored: scope, minimum_free_disk_gb, "
-        "direct_download.follow_redirects, storage.fsync_final_file"
-    ]

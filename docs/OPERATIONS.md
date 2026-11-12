@@ -129,15 +129,14 @@ root.
 
    It accepts only COMPLETE batches of the given production universe (the fingerprint and
    Parquet sha256 in each `batch_manifest.json` must be those of
-   `production_universe_manifest.json`; a universe written before the fingerprints has none on
-   either side and is matched by its sha256; batches prepared by earlier versions, which do not
-   record them, are refused, exit 4), verifies their hashes, rejects overlapping rank intervals, a model
-   active in two batches and batches exported with different `min_model_plddt`, and computes the
-   global active-universe fingerprint with a streaming merge. It also refuses (exit 3) a batch
-   with transient download failures it did not accept, or with download failures recorded
-   without their class by an earlier version (`afdb batch complete` classifies them); the
-   dataset manifest records the definitive and the accepted transient download failures per
-   batch and in total (`download_failures`, `batches_with_accepted_transient_failures`).
+   `production_universe_manifest.json`, otherwise exit 4; a universe written before the
+   fingerprints has none on either side and is matched by its sha256), verifies their hashes,
+   rejects overlapping rank intervals, a model active in two batches and batches exported with
+   different `min_model_plddt`, and computes the global active-universe fingerprint with a
+   streaming merge. It also refuses (exit 3) a batch with transient download failures it did
+   not accept; the dataset manifest records the definitive and the accepted transient download
+   failures per batch and in total (`download_failures`,
+   `batches_with_accepted_transient_failures`).
 
 4. **Split**: `afdb split --universe ... --out ... --dataset-manifest dataset_manifest.json`
    assigns train/val/test by Foldseek cluster and audits sequence and structure leakage with
@@ -425,12 +424,10 @@ need `PAE_FULL_DOWNLOAD_APPROVED=YES` and `PAE_FULL_PARSE_APPROVED=YES` in the e
 | `step3_download.yaml`, `step3_parse.yaml` | Step 3 configs for a run at the repository root; the base of the offline smoke test |
 | `step4_prepare_pae.yaml`, `step4_download.yaml`, `step4_parse.yaml` | the PAE step templates that `afdb batch pae` follows |
 
-The Step 3 configs hold only keys that the code reads. Configs written by earlier versions still
-load; their keys without effect (`scope`, `direct_download.follow_redirects`, `parser`,
-`progress`, `qc.plddt_thresholds`...: the list is `afdb.config.IGNORED_KEYS`) are named in one
-warning line. In `step3_parse.yaml`, `qc.ca_ca_min_warning`/`ca_ca_max_warning` (2.5-4.5 A)
-and `qc.c_n_min_warning`/`c_n_max_warning` (1.0-1.8 A) bound the consecutive CA-CA and C-N
-distances outside which a pair is an intrachain break (`INTRACHAIN_BREAKS`). In
+The Step 3 configs hold only keys that the code reads; an unknown top-level key is a
+configuration error (exit 2). In `step3_parse.yaml`, `qc.ca_ca_min_warning`/`ca_ca_max_warning`
+(2.5-4.5 A) and `qc.c_n_min_warning`/`c_n_max_warning` (1.0-1.8 A) bound the consecutive CA-CA and
+C-N distances outside which a pair is an intrachain break (`INTRACHAIN_BREAKS`). In
 `step3_download.yaml`, `storage.shard_characters` must be 2, the layout that the parse and the
 split read.
 

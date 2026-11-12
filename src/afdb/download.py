@@ -43,7 +43,7 @@ ORDER_SEED = "AFDB_FULL_DOWNLOAD_20260804"
 MODEL_COLUMNS = ["model_id", "accession", "model_version", "model_start", "model_end", "model_length"]
 CHUNK_MODELS = 2000
 # HTTP 429 policy: AFDB rate-limits even at 2 connections, so request starts are paced and
-# one 429 pauses every worker. Configs written before the rate_limit block get these defaults.
+# one 429 pauses every worker. A config without the rate_limit block gets these defaults.
 DEFAULT_CONCURRENCY = 2
 RATE_LIMIT_DEFAULTS = {
     "min_interval_seconds": 0.5,
@@ -63,6 +63,18 @@ MINIMUM_FREE_DISK_GB = 1
 # Download states of a model whose CIF is stored, and of a recorded permanent failure.
 DOWNLOADED_STATES = ("DOWNLOADED_UNPARSED",)
 FAILED_STATES = ("PERMANENT_FAILURE",)
+# State columns that a stored download takes from the result of stream_cif.
+STORED_FIELDS = (
+    "bytes_stored",
+    "content_length",
+    "sha256",
+    "content_type",
+    "etag",
+    "last_modified",
+    "file_write_seconds",
+    "light_check_seconds",
+    "local_path",
+)
 # Classes of a permanent download failure. Definitive: AlphaFold DB answered that the model, or
 # that version of it, does not exist (HTTP 404 or 410 for the file; an API answer without the
 # exact model or version). Transient: every other reason, which does not show the model absent
@@ -126,7 +138,7 @@ def disk_requirement(model_count: int, resources: dict[str, Any] | None) -> dict
     """Free bytes a batch needs.
 
     max(minimum_free_disk_gb, models x disk_bytes_per_model x disk_safety_factor); the three keys
-    come from the `resources` block of the download config; older configs get the defaults.
+    come from the `resources` block of the download config; a missing key gets its default.
     """
     resources = resources or {}
     per_model = resources.get("disk_bytes_per_model", DISK_BYTES_PER_MODEL)
@@ -238,11 +250,6 @@ def validate_url(url: str, purpose: str = "cif") -> str:
     return url
 
 
-def validate_redirect(original_url: str, final_url: str, purpose: str) -> str:
-    validate_url(original_url, purpose)
-    return validate_url(final_url, purpose)
-
-
 def raw_path(
     root: Path, model_id: str, version: str | int, shard_chars: int = 2, suffix: str = ".cif"
 ) -> Path:
@@ -268,7 +275,8 @@ class LightCifChecker:
             self.atom_token_found = True
         self.tail = combined[-10:]
 
-    def finish(self, content_type: str | None = None) -> dict[str, object]:
+    def finish(self, content_type: str | None = None) -> None:
+        """ValueError with its reason unless the content is a plausible CIF."""
         lower = bytes(self.prefix).lower()
         content_type = (content_type or "").lower()
         if self.total_bytes < self.minimum_bytes:
@@ -289,12 +297,6 @@ class LightCifChecker:
             raise ValueError("MMCIF_DATA_BLOCK_MISSING")
         if not self.atom_token_found:
             raise ValueError("ATOM_SITE_TOKEN_MISSING")
-        return {
-            "light_check_status": "PLAUSIBLE_CIF",
-            "bytes_checked": self.total_bytes,
-            "has_data_block": True,
-            "has_atom_site_token": True,
-        }
 
 
 def verify_existing(path: Path, expected_size: int, expected_hash: str, minimum_bytes: int) -> bool:
@@ -584,7 +586,6 @@ async def stream_cif(
     url: str,
     final: Path,
     cfg: dict[str, Any],
-    purpose: str,
     throttle: AsyncRateLimiter | None = None,
     max_429_retries: int | None = None,
 ) -> dict[str, Any]:
@@ -604,11 +605,9 @@ async def stream_cif(
     max_attempts = int(cfg["max_attempts"])
     attempt = 0
 
-    def failure(reason: str, status: int | None) -> dict[str, Any]:
+    def outcome(**fields: Any) -> dict[str, Any]:
         return {
-            "success": False,
-            "failure_reason": reason,
-            "http_status": status,
+            **fields,
             "attempts": attempt,
             "elapsed_seconds": time.monotonic() - started,
             "history": history,
@@ -618,6 +617,9 @@ async def stream_cif(
             "http_5xx": http_5xx,
             "retry_after_seconds": retry_after_total,
         }
+
+    def failure(reason: str, status: int | None) -> dict[str, Any]:
+        return outcome(success=False, failure_reason=reason, http_status=status)
 
     while True:
         attempt += 1
@@ -637,7 +639,7 @@ async def stream_cif(
                 if first.is_redirect:
                     redirected = urljoin(url, first.headers["location"])
                     try:
-                        validate_redirect(url, redirected, "cif")
+                        validate_url(redirected, "cif")
                     except ValueError as exc:
                         raise UnsafeRedirect(first.status_code, str(exc)) from exc
                 else:
@@ -666,20 +668,12 @@ async def stream_cif(
             if status != 200:
                 part.unlink(missing_ok=True)
                 return failure(f"HTTP_{status}", status)
-            return {
+            return outcome(
                 **result,
-                "success": True,
-                "http_status": 200,
-                "attempts": attempt,
-                "elapsed_seconds": time.monotonic() - started,
-                "history": history,
-                "retryable_errors": retryable_errors,
-                "timeouts": timeouts,
-                "http_429": http_429,
-                "http_5xx": http_5xx,
-                "retry_after_seconds": retry_after_total,
-                "request_elapsed_seconds": time.monotonic() - request_started,
-            }
+                success=True,
+                http_status=200,
+                request_elapsed_seconds=time.monotonic() - request_started,
+            )
         except UnsafeRedirect as exc:
             # Not retried: the server would send the same redirect again.
             part.unlink(missing_ok=True)
@@ -735,11 +729,10 @@ async def consume_response(
         os.fsync(handle.fileno())
         write_seconds += time.monotonic() - tick
     check_started = time.monotonic()
-    light = checker.finish(response.headers.get("content-type"))
+    checker.finish(response.headers.get("content-type"))
     check_seconds = time.monotonic() - check_started
     os.replace(part, final)
     return {
-        **light,
         "bytes_stored": final.stat().st_size,
         "sha256": digest.hexdigest(),
         "content_type": response.headers.get("content-type"),
@@ -752,14 +745,13 @@ async def consume_response(
     }
 
 
-def match_api_record(records: list[dict[str, Any]], model_id: str) -> tuple[dict[str, Any] | None, bool]:
-    for record in records:
-        if record.get("modelEntityId") == model_id:
-            return record, False
-    for record in records:
-        if record.get("entryId") == model_id:
-            return record, True
-    return None, False
+def match_api_record(records: list[dict[str, Any]], model_id: str) -> dict[str, Any] | None:
+    """The record of model_id by its modelEntityId, otherwise by its entryId."""
+    for key in ("modelEntityId", "entryId"):
+        for record in records:
+            if record.get(key) == model_id:
+                return record
+    return None
 
 
 def response_json_list(response_text: str) -> list[dict[str, Any]]:
@@ -866,34 +858,19 @@ class ApiFallbackResolver:
         # spent included, is not an answer.
         if cached["http_status"] not in (200, 404):
             return {"resolved": False, "reason": f"API_HTTP_{cached['http_status']}", **cached}
-        record, legacy = match_api_record(cached["records"], str(row["model_id"]))
+        record = match_api_record(cached["records"], str(row["model_id"]))
         if record is None:
             return {"resolved": False, "reason": "API_EXACT_MODEL_NOT_FOUND", **cached}
         if str(record.get("latestVersion")) != str(row["model_version"]):
-            return {
-                "resolved": False,
-                "reason": "VERSION_MISMATCH_NO_SUBSTITUTION",
-                "legacy": legacy,
-                **cached,
-            }
+            return {"resolved": False, "reason": "VERSION_MISMATCH_NO_SUBSTITUTION", **cached}
         url = record.get(self.url_field)
         if not url:
-            return {
-                "resolved": False,
-                "reason": f"API_{self.purpose.upper()}_URL_MISSING",
-                "legacy": legacy,
-                **cached,
-            }
+            return {"resolved": False, "reason": f"API_{self.purpose.upper()}_URL_MISSING", **cached}
         try:
             validate_url(url, self.purpose)
         except ValueError:
-            return {
-                "resolved": False,
-                "reason": f"API_{self.purpose.upper()}_URL_UNSAFE",
-                "legacy": legacy,
-                **cached,
-            }
-        return {"resolved": True, "url": url, "reason": "API_EXACT_VERSION_MATCH", "legacy": legacy, **cached}
+            return {"resolved": False, "reason": f"API_{self.purpose.upper()}_URL_UNSAFE", **cached}
+        return {"resolved": True, "url": url, "reason": "API_EXACT_VERSION_MATCH", **cached}
 
     def save(self):
         self.cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -949,10 +926,21 @@ async def process_model(
             "failure_reason": current["error_message"],
         }
     started = time.monotonic()
+
+    def stored(result: dict[str, Any], resolution_mode: str) -> dict[str, Any]:
+        """The state fields of a stored download."""
+        return {
+            **{key: result.get(key) for key in STORED_FIELDS},
+            "state": "DOWNLOADED_UNPARSED",
+            "resolution_mode": resolution_mode,
+            "completed_at": utc_now(),
+            "total_elapsed_seconds": time.monotonic() - started,
+            "error_type": None,
+            "error_message": None,
+        }
+
     state.update(model_id, state="DIRECT_DOWNLOADING", started_at=utc_now())
-    direct = await stream_cif(
-        client, direct_url, final, config["direct_download"], "direct", throttle=throttle
-    )
+    direct = await stream_cif(client, direct_url, final, config["direct_download"], throttle=throttle)
     common = {
         "direct_attempts": direct["attempts"],
         "direct_http_status": direct.get("http_status"),
@@ -964,30 +952,7 @@ async def process_model(
         "http_5xx": direct["http_5xx"],
     }
     if direct["success"]:
-        fields = {
-            **common,
-            **{
-                k: direct.get(k)
-                for k in [
-                    "bytes_stored",
-                    "content_length",
-                    "sha256",
-                    "content_type",
-                    "etag",
-                    "last_modified",
-                    "file_write_seconds",
-                    "light_check_seconds",
-                    "local_path",
-                ]
-            },
-            "state": "DOWNLOADED_UNPARSED",
-            "resolution_mode": "DIRECT_VERSION_PINNED",
-            "completed_at": utc_now(),
-            "total_elapsed_seconds": time.monotonic() - started,
-            "error_type": None,
-            "error_message": None,
-        }
-        state.update(model_id, **fields)
+        state.update(model_id, **common, **stored(direct, "DIRECT_VERSION_PINNED"))
         return {"model_id": model_id, **direct, "resolution_mode": "DIRECT_VERSION_PINNED"}
     state.update(
         model_id,
@@ -1031,7 +996,6 @@ async def process_model(
         api["url"],
         final,
         config["direct_download"],
-        "fallback",
         throttle=throttle,
         max_429_retries=int(throttle.cfg["max_429_retries"]) - direct["http_429"],
     )
@@ -1042,33 +1006,14 @@ async def process_model(
         "http_5xx": direct["http_5xx"] + fallback["http_5xx"],
     }
     if fallback["success"]:
-        fields = {
+        state.update(
+            model_id,
             **totals,
-            **{
-                k: fallback.get(k)
-                for k in [
-                    "bytes_stored",
-                    "content_length",
-                    "sha256",
-                    "content_type",
-                    "etag",
-                    "last_modified",
-                    "file_write_seconds",
-                    "light_check_seconds",
-                    "local_path",
-                ]
-            },
-            "fallback_attempts": fallback["attempts"],
-            "fallback_http_status": fallback["http_status"],
-            "fallback_elapsed_seconds": fallback["elapsed_seconds"],
-            "state": "DOWNLOADED_UNPARSED",
-            "resolution_mode": "API_FALLBACK_EXACT_VERSION",
-            "completed_at": utc_now(),
-            "total_elapsed_seconds": time.monotonic() - started,
-            "error_type": None,
-            "error_message": None,
-        }
-        state.update(model_id, **fields)
+            **stored(fallback, "API_FALLBACK_EXACT_VERSION"),
+            fallback_attempts=fallback["attempts"],
+            fallback_http_status=fallback["http_status"],
+            fallback_elapsed_seconds=fallback["elapsed_seconds"],
+        )
         return {
             "model_id": model_id,
             **fallback,
@@ -1106,7 +1051,7 @@ async def run_phase(
     state: DownloadState,
     throttle: AsyncRateLimiter,
     no_api: bool,
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+) -> dict[str, Any]:
     limits = httpx.Limits(max_connections=concurrency, max_keepalive_connections=concurrency)
     timeout = httpx.Timeout(
         float(config["direct_download"]["total_timeout_seconds"]),
@@ -1176,7 +1121,7 @@ async def run_phase(
         "max_rss_mib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024,
         "max_active_connections": min(concurrency, len(rows)),
     }
-    return metrics, results
+    return metrics
 
 
 def input_gate(root: Path, config: dict[str, Any], *, retry_failed: bool = False) -> dict[str, Any]:
@@ -1195,9 +1140,6 @@ def input_gate(root: Path, config: dict[str, Any], *, retry_failed: bool = False
       count(*) FILTER(WHERE model_version IS NULL),count(*) FILTER(WHERE model_length<=0)
       FROM read_parquet('{model}')""").fetchone()
     failures = []
-    configured_count = config.get("expected", {}).get("expected_model_count")
-    if configured_count is not None and int(configured_count) != int(row[1]):
-        failures.append("execution-specific expected_model_count differs from the model input")
     if any(row[i] for i in range(2, 6)):
         failures.append("null or invalid model fields")
     pending = row[1]
@@ -1219,11 +1161,9 @@ def input_gate(root: Path, config: dict[str, Any], *, retry_failed: bool = False
         "null_accession": row[3],
         "null_model_version": row[4],
         "invalid_model_length": row[5],
-        "candidate_models": row[1],
         "pending_models": pending,
         "free_disk_bytes": free,
         "disk_requirement": disk,
-        "connectivity": "NOT_PROBED",
     }
 
 
@@ -1232,8 +1172,7 @@ def _run_metrics(chunks: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def previous_runs(path: Path, logger: logging.Logger | None = None) -> list[dict[str, Any]]:
-    """The `runs` of an earlier download report; a report written before the run history counts
-    as one run; an unreadable report starts a new history."""
+    """The `runs` of an earlier download report; an unreadable report starts a new history."""
     try:
         report = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -1242,28 +1181,7 @@ def previous_runs(path: Path, logger: logging.Logger | None = None) -> list[dict
         if logger:
             logger.warning("unreadable %s, its run history is lost: %s", path, exc)
         return []
-    if not isinstance(report, dict):
-        return []
-    if isinstance(report.get("runs"), list):
-        return report["runs"]
-    return [
-        {
-            "started_at_utc": None,
-            "finished_at_utc": None,
-            "retry_failed": None,
-            **{
-                key: report.get(key)
-                for key in (
-                    "status",
-                    "downloaded_unparsed",
-                    "permanent_failures",
-                    "retried_failed",
-                    "recovered_failed",
-                )
-            },
-            "metrics": _run_metrics(report.get("batch_metrics") or []),
-        }
-    ]
+    return report["runs"] if isinstance(report, dict) and isinstance(report.get("runs"), list) else []
 
 
 def download_status(scope_models: int, downloaded: int) -> str:
@@ -1316,7 +1234,7 @@ def download_all(
         # One HTTP client and one API cache save per chunk.
         for start in range(0, len(scope), CHUNK_MODELS):
             batch = scope.iloc[start : start + CHUNK_MODELS]
-            metrics, _ = asyncio.run(run_phase(batch, concurrency, root, config, state, throttle, no_api))
+            metrics = asyncio.run(run_phase(batch, concurrency, root, config, state, throttle, no_api))
             aggregate.append(metrics)
             logger.info("full progress=%d/%d", min(start + len(batch), len(scope)), len(scope))
         counts = state.counts()

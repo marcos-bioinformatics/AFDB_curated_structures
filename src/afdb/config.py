@@ -3,7 +3,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import sys
 import tempfile
 import tomllib
 from collections.abc import Mapping
@@ -54,14 +53,8 @@ def is_workspace(path: Path) -> bool:
 
 
 def _is_afdb_root(path: Path) -> bool:
-    workspace_marker = path / ".afdb-workspace.json"
-    if workspace_marker.is_file():
-        if is_workspace(path):
-            return True
-        try:
-            json.loads(workspace_marker.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return False
+    if is_workspace(path):
+        return True
     marker = path / "pyproject.toml"
     if not marker.is_file():
         return False
@@ -120,51 +113,22 @@ def _construct_mapping(loader: StrictSafeLoader, node: yaml.MappingNode, deep: b
 StrictSafeLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_mapping)
 
 TOP_LEVEL_KEYS = {
-    # sample and adaptive_concurrency are obsolete pilot keys: older configs still load and the
-    # downloader ignores them. So is the top-level minimum_free_disk_gb: the disk preflight reads the
-    # resources block. In step3_parse, benchmark (and parallel.models_per_batch) are obsolete pilot
-    # keys that the parser ignores. IGNORED_KEYS lists every accepted key without effect.
     "step3_download": {
         "project_root",
-        "scope",
-        "strategy",
-        "download_only",
-        "parse_structures",
-        "compress",
         "fixed_concurrency",
-        "api_fallback_enabled",
-        "api_concurrency",
-        "api_requests_per_second",
-        "resume",
-        "minimum_free_disk_gb",
         "continue_on_permanent_failure",
         "inputs",
         "full_manifest",
         "full_ids_tsv",
         "full_state",
-        "expected",
-        "sample",
         "direct_download",
         "api_fallback",
         "rate_limit",
-        "adaptive_concurrency",
         "storage",
         "resources",
         "output",
     },
-    "step3_parse": {
-        "project_root",
-        "schema",
-        "inputs",
-        "expected",
-        "parser",
-        "parallel",
-        "progress",
-        "qc",
-        "benchmark",
-        "output",
-        "dssp",
-    },
+    "step3_parse": {"project_root", "inputs", "parallel", "qc", "output", "dssp"},
     # The PAE steps (afdb.pae); afdb batch pae writes these configs (afdb.pae.batch.step4_configs).
     "step4_prepare": {
         "project_root",
@@ -219,82 +183,8 @@ TOP_LEVEL_KEYS = {
 }
 
 
-# Keys (dotted for nested ones) that older configs carry and the code never reads: they still
-# load, with one warning line listing them; afdb batch prepare and config/production no longer
-# write them. (parallel.models_per_batch has its own warning in afdb.steps.step3_parse_cif.)
-IGNORED_KEYS = {
-    "step3_download": (
-        "scope",
-        "strategy",
-        "download_only",
-        "parse_structures",
-        "compress",
-        "api_fallback_enabled",
-        "api_concurrency",
-        "api_requests_per_second",
-        "resume",
-        "minimum_free_disk_gb",
-        "sample",
-        "adaptive_concurrency",
-        "direct_download.base_url",
-        "direct_download.follow_redirects",
-        "direct_download.keep_raw_cif",
-        "direct_download.compress",
-        "api_fallback.concurrency",
-        "api_fallback.exact_model_match_required",
-        "api_fallback.allow_legacy_entry_id_match",
-        "api_fallback.allow_different_version_substitution",
-        "api_fallback.cache_responses",
-        "storage.temporary_suffix",
-        "storage.fsync_final_file",
-        "storage.calculate_sha256",
-        "output.csv_encoding",
-    ),
-    "step3_parse": (
-        "schema",
-        "expected",
-        "parser",
-        "progress",
-        "benchmark",
-        "inputs.cif_gzip_root",
-        "parallel.mode",
-        "parallel.laptop_worker_candidates",
-        "parallel.workstation_worker_candidates",
-        "parallel.memory_safety_limit_gb",
-        "qc.plddt_thresholds",
-        "qc.calculate_backbone_bond_lengths",
-        "qc.calculate_backbone_torsions",
-        "qc.calculate_radius_of_gyration",
-        "qc.calculate_bounding_box",
-        "qc.calculate_ca_contact_density",
-        "qc.calculate_all_atom_clashes",
-        "output.metric_float_dtype",
-        "output.csv_encoding",
-        "output.csv_separator",
-        "output.include_sequence_in_csv",
-        "output.emit_long_residue_table",
-    ),
-}
-_MISSING = object()
-
-
-def ignored_keys(config: Mapping[str, Any], command: str) -> list[str]:
-    """The IGNORED_KEYS of command present in config."""
-    found = []
-    for dotted in IGNORED_KEYS.get(command, ()):
-        value: Any = config
-        for part in dotted.split("."):
-            value = value.get(part, _MISSING) if isinstance(value, Mapping) else _MISSING
-        if value is not _MISSING:
-            found.append(dotted)
-    return found
-
-
 def warn_ignored_keys(config: Mapping[str, Any], command: str, path: Path) -> None:
-    """One stderr line listing the keys of config that have no effect, if any."""
-    found = ignored_keys(config, command)
-    if found:
-        print(f"warning: {path}: keys without effect, ignored: {', '.join(found)}", file=sys.stderr)
+    """Nothing: no accepted key is without effect. Kept for its caller in afdb.cli."""
 
 
 def load_yaml_strict(path: Path, command: str | None = None) -> dict[str, Any]:

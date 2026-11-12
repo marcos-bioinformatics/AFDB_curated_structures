@@ -144,8 +144,6 @@ def _download_config() -> dict[str, Any]:
     config = yaml.safe_load((PROJECT_ROOT / "config/production/step3_download.yaml").read_text())
     config["project_root"] = "../.."
     config["fixed_concurrency"] = 1
-    config["api_fallback_enabled"] = False
-    config["minimum_free_disk_gb"] = 0
     config["resources"]["minimum_free_disk_gb"] = 0
     config["api_fallback"]["enabled"] = False
     config["direct_download"]["minimum_response_bytes"] = 500
@@ -192,7 +190,7 @@ def _create_root(root: Path) -> tuple[Path, Path, dict[str, Any]]:
         assert len(data) >= 500
         checker = LightCifChecker(500)
         checker.feed(data)
-        assert checker.finish("chemical/x-mmcif")["light_check_status"] == "PLAUSIBLE_CIF"
+        checker.finish("chemical/x-mmcif")  # raises unless a plausible CIF
         path = fixture_root / f"{record['model_id']}-model_v{record['model_version']}.cif"
         path.write_bytes(data)
         scalar, _ = parse_cif(path, record, qc)
@@ -217,8 +215,8 @@ class OfflineGuard:
         self.network_attempts.append({"api": "socket/httpx", "args": repr(args)[:300]})
         raise AssertionError("offline smoke forbids every network attempt")
 
-    async def copy_cif(self, client, url, final: Path, config, purpose, **_):
-        del client, url, purpose
+    async def copy_cif(self, client, url, final: Path, config, **_):
+        del client, url
         if self.interrupt_after is not None and len(self.copies) >= self.interrupt_after:
             raise KeyboardInterrupt("deterministic interruption after committed local copies")
         if self.copy_delay_seconds:
@@ -229,7 +227,7 @@ class OfflineGuard:
         data = source.read_bytes()
         checker = LightCifChecker(int(config["minimum_response_bytes"]))
         checker.feed(data)
-        light = checker.finish("chemical/x-mmcif")
+        checker.finish("chemical/x-mmcif")
         final.parent.mkdir(parents=True, exist_ok=True)
         part = Path(str(final) + ".part")
         part.write_bytes(data)
@@ -238,7 +236,6 @@ class OfflineGuard:
         os.replace(part, final)
         self.copies.append(final.name)
         return {
-            **light,
             "success": True,
             "http_status": 200,
             "attempts": 1,

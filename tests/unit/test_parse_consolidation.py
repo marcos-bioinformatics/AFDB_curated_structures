@@ -205,7 +205,7 @@ def test_ctrl_c_cancels_the_queued_shards(tmp_path: Path, monkeypatch) -> None:
     assert [future.cancelled() for future in pool.futures] == [False, True, True]
 
 
-def test_a_legacy_parse_config_loads_with_one_warning(tmp_path: Path, capsys) -> None:
+def test_the_parse_dry_run_checks_the_qc_ranges(tmp_path: Path, capsys) -> None:
     pd.DataFrame(
         {
             "global_rank": [1],
@@ -221,21 +221,12 @@ def test_a_legacy_parse_config_loads_with_one_warning(tmp_path: Path, capsys) ->
     root = tmp_path / "work/b000"
     config = root / "config/step3_parse.yaml"
     document = yaml.safe_load(config.read_text())
-    # Keys that the parse writer of earlier versions wrote and the parser never read.
-    document["schema"] = {"pipeline_version": "step3c-parser-0.4.0"}
-    document["parallel"]["memory_safety_limit_gb"] = 48
-    document["qc"]["plddt_thresholds"] = {"low": 70}
-    document["output"]["metric_float_dtype"] = "float32"
-    config.write_text(yaml.safe_dump(document, sort_keys=False))
     for path in ("data/parquet/step3_download_manifest.parquet", "state/step3b/full_download_state.sqlite"):
         (root / path).parent.mkdir(parents=True, exist_ok=True)
         (root / path).touch()
     (root / "data/raw/afdb_cif/cif_raw").mkdir(parents=True)
-    capsys.readouterr()
     assert cli.main(["step3", "parse-cif", "--config", str(config), "--dry-run"]) == 0
-    warnings = [line for line in capsys.readouterr().err.splitlines() if line.startswith("warning:")]
-    ignored = "schema, parallel.memory_safety_limit_gb, qc.plddt_thresholds, output.metric_float_dtype"
-    assert warnings == [f"warning: {config.resolve()}: keys without effect, ignored: {ignored}"]
+    capsys.readouterr()
     # The dry run checks the qc ranges.
     document["qc"]["ca_ca_min_warning"] = 5.0
     config.write_text(yaml.safe_dump(document, sort_keys=False))

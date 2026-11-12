@@ -21,7 +21,6 @@ from afdb.config import (
     PreflightBlocked,
     RuntimeFailure,
     find_project_root,
-    ignored_keys,
     load_yaml_strict,
     sha256_file,
 )
@@ -187,6 +186,10 @@ def _complete_batch(
         "min_model_plddt": min_model_plddt,
         "production_universe": stored_universe(universe),
         "production_universe_sha256": sha256_file(universe),
+        "permanent_failures": {
+            "download_classes": batch.download_failure_classes(None),
+            "transient_accepted": False,
+        },
         "metadata_parquet_path": "final/metadata.parquet",
         "compact_csv_path": "final/compact.csv.gz",
         "exclusions_path": "final/exclusions.parquet",
@@ -389,10 +392,6 @@ def test_finalize_refuses_unaccepted_transient_download_failures(tmp_path: Path,
     one.write_text(json.dumps({**document, "permanent_failures": definitive_only}))
     result = finalize_dataset([one], universe, tmp_path / "dataset2.json", source_commit="x")
     assert result["batches_with_accepted_transient_failures"] == []
-    # A batch completed before the classes, with download failures, must be classified first.
-    one.write_text(json.dumps({**document, "permanent_failures": {"download": 3, "parse": 0, "total": 3}}))
-    with pytest.raises(PreflightBlocked, match="without their class"):
-        finalize_dataset([one], universe, tmp_path / "dataset3.json", source_commit="x")
 
 
 def test_prepare_batch_records_its_production_universe(tmp_path: Path) -> None:
@@ -408,7 +407,7 @@ def test_prepare_batch_records_its_production_universe(tmp_path: Path) -> None:
     assert prepare_batch(legacy, "b001", 1, 2, tmp_path / "work")["production_universe"] is None
 
 
-def test_finalize_refuses_batches_of_another_universe_or_without_one(tmp_path: Path, capsys) -> None:
+def test_finalize_refuses_batches_of_another_universe(tmp_path: Path, capsys) -> None:
     production = _production_universe(tmp_path)
     universe = production / UNIVERSE_MANIFEST
     one = _complete_batch(tmp_path / "b1", "b1", 1, _records(0, 2), universe=production / UNIVERSE)
@@ -422,14 +421,11 @@ def test_finalize_refuses_batches_of_another_universe_or_without_one(tmp_path: P
     one.write_text(json.dumps({**document, "production_universe_sha256": "0" * 64}))
     with pytest.raises(IntegrityError, match="prepared from another production universe"):
         finalize_dataset([one], universe, tmp_path / "x.json", source_commit="x")
-    # A batch prepared before the binding is refused, through the CLI with exit code 4.
-    legacy = {k: v for k, v in document.items() if not k.startswith("production_universe")}
-    one.write_text(json.dumps(legacy))
+    # Through the CLI: exit code 4, and no dataset manifest.
     argv = ["batch", "finalize", "--batch-manifest", str(one), "--production-universe-manifest"]
     argv += [str(universe), "--output", str(tmp_path / "x.json"), "--source-commit", "x"]
     assert cli.main(argv) == 4
-    err = capsys.readouterr().err
-    assert "the batch records no production universe" in err and "prepare and run it again" in err
+    assert "prepared from another production universe" in capsys.readouterr().err
     assert not (tmp_path / "x.json").exists()
     # The universe manifest must be one of afdb universe.
     one.write_text(json.dumps(document))
@@ -779,12 +775,8 @@ def test_config_writers_hold_no_obsolete_keys_and_match_the_template(tmp_path: P
     download_config = yaml.safe_load((root / "config/step3_download.yaml").read_text())
     export_config = yaml.safe_load((root / "config/cif_only_export.yaml").read_text())
     assert "models_per_batch" not in parse_config["parallel"] and "benchmark" not in parse_config
-    # Neither the writers nor the production configs hold a key that the code does not read.
-    assert ignored_keys(parse_config, "step3_parse") == []
-    assert ignored_keys(download_config, "step3_download") == []
     for name, command in (("step3_parse.yaml", "step3_parse"), ("step3_download.yaml", "step3_download")):
         production = yaml.safe_load((ROOT / "config/production" / name).read_text())
-        assert ignored_keys(production, command) == []
         # The same keys and values as the batch configs, but for the input paths and the root.
         written = download_config if command == "step3_download" else parse_config
         assert {k: v for k, v in production.items() if k not in ("project_root", "inputs")} == {

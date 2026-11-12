@@ -84,7 +84,6 @@ def _fetch(tmp_path: Path, script, log, clock, throttle, model_ids, rate_limited
                     direct_version_pinned_url(model_id, 6),
                     tmp_path / f"{model_id}.cif",
                     CFG,
-                    "direct",
                     throttle,
                 )
 
@@ -134,7 +133,7 @@ def _workspace(tmp_path: Path, monkeypatch, script, log, clock, **rate_limit) ->
     prepare_batch(universe, "b000", 1, 2, tmp_path / "work")
     config = tmp_path / "work/b000/config/step3_download.yaml"
     document = yaml.safe_load(config.read_text())
-    document["minimum_free_disk_gb"] = document["resources"]["minimum_free_disk_gb"] = 0
+    document["resources"]["minimum_free_disk_gb"] = 0
     document["rate_limit"].update(rate_limit)
     config.write_text(yaml.safe_dump(document, sort_keys=False))
     transport = _afdb(script, log, clock)
@@ -253,30 +252,13 @@ def test_report_keeps_the_counts_of_every_run(tmp_path: Path, monkeypatch, clock
             assert datetime.fromisoformat(run[key]).tzinfo is not None
 
 
-def test_a_report_without_run_history_becomes_the_first_run(tmp_path: Path) -> None:
+def test_a_missing_or_unreadable_report_starts_a_new_run_history(tmp_path: Path) -> None:
     path = tmp_path / "step3b_full_download_result.json"
     assert previous_runs(path) == []
     path.write_text("{not json")
     assert previous_runs(path) == []
-    path.write_text(
-        json.dumps(
-            {
-                "status": "COMPLETE_WITH_ISOLATED_FAILURES",
-                "downloaded_unparsed": 200,
-                "permanent_failures": 0,
-                "retried_failed": 0,
-                "recovered_failed": 0,
-                "batch_metrics": [{"attempted": 150, "http_429": 3}, {"attempted": 50, "http_429": 1}],
-            }
-        )
-    )
-    [run] = previous_runs(path)
-    assert run["started_at_utc"] is None and run["status"] == "COMPLETE_WITH_ISOLATED_FAILURES"
-    assert (run["metrics"]["attempted"], run["metrics"]["http_429"], run["metrics"]["timeouts"]) == (
-        200,
-        4,
-        0,
-    )
+    path.write_text(json.dumps({"status": "COMPLETE", "runs": [{"status": "COMPLETE"}]}))
+    assert previous_runs(path) == [{"status": "COMPLETE"}]
 
 
 def test_old_config_without_rate_limit_loads_with_the_defaults(tmp_path: Path, monkeypatch, clock) -> None:

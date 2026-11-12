@@ -84,8 +84,10 @@ def _replace_manifest(path: Path, manifest: Mapping[str, Any]) -> None:
 
 
 # Prepare: exact global_rank slice -> marked workspace with Step 3 inputs and configs.
-# The configs hold only keys the code reads (afdb.config.IGNORED_KEYS lists those of older configs).
+# The configs hold only keys the code reads.
 def _download_config() -> dict[str, Any]:
+    from .download import RATE_LIMIT_DEFAULTS
+
     return {
         "project_root": "..",
         "fixed_concurrency": 2,
@@ -113,12 +115,7 @@ def _download_config() -> dict[str, Any]:
             "base_url": "https://alphafold.ebi.ac.uk/api/prediction",
             "requests_per_second": 1,
         },
-        "rate_limit": {
-            "min_interval_seconds": 0.5,
-            "backoff_base_seconds": 5,
-            "max_cooldown_seconds": 300,
-            "max_429_retries": 20,
-        },
+        "rate_limit": dict(RATE_LIMIT_DEFAULTS),
         # shard_characters must be 2 (afdb.download.SHARD_CHARACTERS): the parse and the split read
         # that layout.
         "storage": {"root": "data/raw/afdb_cif/cif_raw", "shard_characters": 2},
@@ -343,13 +340,9 @@ def _reasons(entry: Mapping[str, Any]) -> str:
 
 
 def unaccepted_transient_failures(manifest: Mapping[str, Any]) -> int:
-    """Transient download failures of a batch manifest that were not accepted; the download
-    failures of a manifest written before the classes count as such."""
-    failures = manifest.get("permanent_failures") or {}
-    classes = failures.get("download_classes")
-    if classes is None:
-        return int(failures.get("download", (manifest.get("download_summary") or {}).get("failure") or 0))
-    return 0 if failures.get("transient_accepted") else int(classes["transient"]["count"])
+    """Transient download failures of a COMPLETE batch manifest that were not accepted."""
+    failures = manifest["permanent_failures"]
+    return 0 if failures["transient_accepted"] else int(failures["download_classes"]["transient"]["count"])
 
 
 def complete_batch(batch_root: Path, *, accept_transient_failures: bool = False) -> dict[str, Any]:
@@ -366,11 +359,9 @@ def complete_batch(batch_root: Path, *, accept_transient_failures: bool = False)
     final = batch_root / "final"
     contract_path = final / "cif_only_export_contract.json"
     training_path = final / "training_backbone_manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest = _read_batch_manifest(manifest_path)
     contract = json.loads(contract_path.read_text(encoding="utf-8"))
     training = json.loads(training_path.read_text(encoding="utf-8"))
-    if manifest.get("schema_version") != BATCH_MANIFEST_SCHEMA:
-        raise RuntimeError("invalid production batch manifest schema")
     # The export must come from this batch's universe; requested = active + excluded.
     universe = manifest["universe"]
     active = contract["active_universe"]
@@ -490,13 +481,6 @@ def _assert_batch_of_universe(
 ) -> None:
     """The batch was prepared from the universe Parquet of the production universe manifest: the
     same fingerprint (both None for a universe written before the fingerprints) and sha256."""
-    if "production_universe" not in document or "production_universe_sha256" not in document:
-        raise IntegrityError(
-            f"{manifest_path}: the batch records no production universe (production_universe and "
-            "production_universe_sha256 in batch_manifest.json): it was prepared by an earlier version "
-            "of afdb batch prepare and cannot be matched with the production universe manifest; "
-            "prepare and run it again"
-        )
     batch_universe, batch_sha256 = document["production_universe"], document["production_universe_sha256"]
     if batch_universe != universe or batch_sha256 != sha256:
         raise IntegrityError(
@@ -508,25 +492,16 @@ def _assert_batch_of_universe(
 
 def _accepted_download_failures(document: Mapping[str, Any], manifest_path: Path) -> dict[str, Any]:
     """The download failures of a COMPLETE batch for the dataset manifest: definitive and accepted
-    transient counts and reasons. A batch with transient failures it did not accept, or with
-    download failures recorded without their class (an earlier version), is refused."""
-    root = manifest_path.parent
-    failures = document.get("permanent_failures") or {}
-    classes = failures.get("download_classes")
-    if classes is None and unaccepted_transient_failures(document):
-        raise PreflightBlocked(
-            f"{manifest_path}: {unaccepted_transient_failures(document)} download failures recorded "
-            "without their class (definitive or transient) by an earlier version: run afdb batch complete "
-            f"--batch-root {root} to classify them"
-        )
+    transient counts and reasons. A batch with transient failures it did not accept is refused."""
+    classes = document["permanent_failures"]["download_classes"]
     if unaccepted_transient_failures(document):
         transient = classes["transient"]
         raise PreflightBlocked(
             f"{manifest_path}: {transient['count']} transient download failures ({_reasons(transient)}) "
             "were not accepted; they do not show the models absent from AlphaFold DB: run afdb batch run "
-            f"--batch-root {root} --retry-failed, or accept them with --accept-transient-failures"
+            f"--batch-root {manifest_path.parent} --retry-failed, or accept them with "
+            "--accept-transient-failures"
         )
-    classes = classes or download_failure_classes(None)
     return {
         "definitive": classes["definitive"]["count"],
         "transient_accepted": classes["transient"]["count"],
@@ -673,13 +648,12 @@ def finalize_dataset(
         "global_active_universe": global_universe,
     }
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = output_path.with_name(f".{output_path.name}.tmp")
-    write_json(temporary, manifest)
-    temporary.replace(output_path)
+    _replace_manifest(output_path, manifest)
     return manifest
 
 
-# Run: download (resume) -> parse -> export -> compact -> complete; every stage resumes.
+# Run: download (resume) -> parse -> export -> compact -> complete; every stage resumes. Each
+# stage gets the options of run_batch and names those it reads.
 def _cif_only_config(batch_root: Path, manifest: Mapping[str, Any]) -> dict[str, Any]:
     path = batch_root / manifest["paths"]["cif_only_config"]
     config = yaml.load(path.read_text(encoding="utf-8"), Loader=StrictSafeLoader)
@@ -700,13 +674,7 @@ def _cif_only_config(batch_root: Path, manifest: Mapping[str, Any]) -> dict[str,
     return config
 
 
-def _reopen(
-    batch_root: Path,
-    manifest: Mapping[str, Any],
-    *,
-    retry_failed: bool = False,
-    accept_transient_failures: bool = False,
-) -> str:
+def _reopen(batch_root: Path, manifest: Mapping[str, Any], **_: bool) -> str:
     """The first stage of a retry: a COMPLETE batch becomes RETRYING until it completes again."""
     step4 = [name for name in STEP4_PATHS if (batch_root / name).exists()]
     if step4:
@@ -720,13 +688,7 @@ def _reopen(
     return f"COMPLETE batch reopened, {RETRYING} until it is complete again"
 
 
-def _download(
-    batch_root: Path,
-    manifest: Mapping[str, Any],
-    *,
-    retry_failed: bool = False,
-    accept_transient_failures: bool = False,
-) -> str:
+def _download(batch_root: Path, manifest: Mapping[str, Any], *, retry_failed: bool = False, **_: bool) -> str:
     from .download import DOWNLOAD_REPORT
     from .steps import step3_download_cif
 
@@ -757,13 +719,7 @@ def _download(
     return line
 
 
-def _parse(
-    batch_root: Path,
-    manifest: Mapping[str, Any],
-    *,
-    retry_failed: bool = False,
-    accept_transient_failures: bool = False,
-) -> str:
+def _parse(batch_root: Path, manifest: Mapping[str, Any], *, retry_failed: bool = False, **_: bool) -> str:
     from .steps import step3_parse_cif
 
     # resume skips the parsed models; retry_failed also parses the failed ones again.
@@ -777,13 +733,7 @@ def _parse(
     return f"{counts}, {dssp_warnings} without DSSP" if dssp_warnings else counts
 
 
-def _export(
-    batch_root: Path,
-    manifest: Mapping[str, Any],
-    *,
-    retry_failed: bool = False,
-    accept_transient_failures: bool = False,
-) -> str:
+def _export(batch_root: Path, manifest: Mapping[str, Any], **_: bool) -> str:
     config = _cif_only_config(batch_root, manifest)
     result = export_cif_only(
         config["selection"],
@@ -800,13 +750,7 @@ def _export(
     )
 
 
-def _compact(
-    batch_root: Path,
-    manifest: Mapping[str, Any],
-    *,
-    retry_failed: bool = False,
-    accept_transient_failures: bool = False,
-) -> str:
+def _compact(batch_root: Path, manifest: Mapping[str, Any], *, retry_failed: bool = False, **_: bool) -> str:
     config = _cif_only_config(batch_root, manifest)
     final = config["output_dir"]
     training = final / "training_backbone_manifest.json"
@@ -854,11 +798,7 @@ def _compact(
 
 
 def _complete(
-    batch_root: Path,
-    manifest: Mapping[str, Any],
-    *,
-    retry_failed: bool = False,
-    accept_transient_failures: bool = False,
+    batch_root: Path, manifest: Mapping[str, Any], *, accept_transient_failures: bool = False, **_: bool
 ) -> str:
     # Unaccepted transient download failures stop the batch here, before it is COMPLETE.
     completed = complete_batch(batch_root, accept_transient_failures=accept_transient_failures)

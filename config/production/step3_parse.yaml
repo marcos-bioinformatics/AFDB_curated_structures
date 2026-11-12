@@ -1,6 +1,5 @@
 project_root: ../..
-# Every key here is read; the keys of older configs without effect (afdb.config.IGNORED_KEYS)
-# still load, with a warning.
+# Every key here is read.
 
 inputs:
   model_level: data/parquet/step2_member_models.parquet

@@ -1,7 +1,6 @@
 project_root: ../..
 # The conservative policy of afdb batch prepare (docs/OPERATIONS.md, download rate-limit policy):
-# 2 connections and the API fallback at 1 request per second. Every key here is read; the keys of
-# older configs without effect (afdb.config.IGNORED_KEYS) still load, with a warning.
+# 2 connections and the API fallback at 1 request per second. Every key here is read.
 fixed_concurrency: 2
 continue_on_permanent_failure: true
 
