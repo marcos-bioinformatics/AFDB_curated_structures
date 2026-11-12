@@ -55,7 +55,7 @@ members to take per cluster) stays as metadata.
 | Universe (`afdb universe`) | **7,361,656 models** in 203,138 clusters |
 | Split assignment (`afdb split`) | 182,827 / 10,154 / 10,157 clusters (train / validation / test) |
 | Demonstration batch ([examples/](examples/)) | 200 models requested, 200 active, 0 excluded; 3.3 min of download and about 1.5 min for the rest |
-| Tests | 356, offline, about 2 min |
+| Tests | 348, offline, about 2 min |
 
 The universe is computed in full. The structures have only been downloaded and
 parsed in small batches (200 and 500 models): AlphaFold DB answers HTTP 429 to
@@ -94,7 +94,7 @@ cd afdb-curated-structures
 conda env create -f environment.yml   # Python 3.11, DSSP, MMseqs2, Foldseek
 conda activate afdb
 pip install -e .
-pytest                                # 356 tests, no network
+pytest                                # 348 tests, no network
 ```
 
 `environment.yml` pins the versions the tests were validated with;

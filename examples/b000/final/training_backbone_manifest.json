@@ -19,12 +19,12 @@
   "shard_count": 1,
   "shards": [
     {
-      "file_size_bytes": 3520564,
+      "file_size_bytes": 3520560,
       "global_rank_first": 1,
       "global_rank_last": 200,
       "path": "training_backbone_shards/backbone-00000.parquet",
       "row_count": 200,
-      "sha256": "c76d39f66a68044c7dbf1fe0e5c2e4e277881a22275f7c1b11b1d4d4c3bee820"
+      "sha256": "74f4d8c5ed0a5fdf0cf7b8ece59ac0907efd6b04aeeb4ebb676c08fc7b094fca"
     }
   ],
   "total_rows": 200,

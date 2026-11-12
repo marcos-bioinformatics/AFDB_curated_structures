@@ -16,13 +16,10 @@ above 85) and processes them as one batch, `b000`:
    200 models for sequence leakage (MMseqs2) and structural similarity (Foldseek), then checks
    the fold_novel candidates without Foldseek's prefilter.
 
-The CIF files were downloaded on 2026-10-30 with a development version of
-afdb-curated-structures 0.2.0 and the default batch configs. The files here were regenerated
-afterwards with the code of this repository, without new downloads (`source_commit` of
-`dataset_manifest.json` is the release tag, `v0.2.0`): a fresh
-`afdb batch prepare` and an `afdb batch run` on the CIF files and download state of that run (no
-network: the download stage finds every file already downloaded), then `afdb batch finalize`
-and `afdb split`. Everything here can be regenerated with [`run_demo.sh`](run_demo.sh). The
+The run was made on 2026-11-12 with the code of this repository, the environment of
+`environment.yml` and the default batch configs, downloading the CIF files from AlphaFold DB
+(`source_commit` of `dataset_manifest.json` is the release tag, `v0.2.0`). Everything here can be
+regenerated with [`run_demo.sh`](run_demo.sh). The
 [PAE sample](#pae-sample-optional-step-4) comes from a separate 10-model batch.
 
 ## Reproduce
@@ -75,32 +72,30 @@ runs of the same batch write byte-identical files in `final/`, except `provenanc
 ## Measured numbers
 
 WSL2 (Ubuntu 22.04) on a 20-thread machine, default settings: 2 download connections, 8 parse
-workers, 8 split threads. The download was measured on 2026-10-30 by an earlier version of the
-script, which ran the download stage by itself (a command of the development versions) before
-`afdb batch run`; the other rows are those of the regeneration.
+workers, 8 split threads.
 
 | Step | Wall time | Exit code |
 |---|---:|---:|
-| `afdb batch prepare` | 13 s | 0 |
-| download stage alone (2026-10-30) | 197.4 s | 0 |
+| `afdb batch prepare` | 14 s | 0 |
+| `afdb batch run` (download, parse, export, compact, complete) | 234 s | 0 |
 | `--retry-failed` | not needed | - |
-| `afdb batch run` (download resume, parse, export, compact, complete) | 53 s | 0 |
 | `afdb batch finalize` | 1 s | 0 |
 | `afdb split` (audit rounds and fold_novel check) | 22 s | 0 |
 
-- **Download**: 200 of 200 CIF files (48.7 MB) by direct download, about 1 file/s. AlphaFold DB
-  answered HTTP 429 four times; the shared cooldowns added up to 99.8 s and each of the 4 requests
-  succeeded on retry. 0 permanent failures (`permanent_failures.download_classes`: 0 definitive,
-  0 transient), 0 API fallbacks, so no `--retry-failed`.
+- **Download**: 200 of 200 CIF files (48.7 MB) by direct download, about 1 file/s, which is most
+  of the time of `afdb batch run`. AlphaFold DB answered HTTP 429 four times; the shared cooldowns
+  added up to 99.8 s and each of the 4 requests succeeded on retry. 0 permanent failures
+  (`permanent_failures.download_classes`: 0 definitive, 0 transient), 0 API fallbacks, so no
+  `--retry-failed`.
 - **Batch**: requested 200 = active 200 + excluded 0. Parse: 200 `PARSED_OK`, 0 with warnings,
   0 failures; DSSP succeeded for all 200. No model has a mean pLDDT below the training threshold
   of 70 (`LOW_MODEL_PLDDT`): the lowest is 72.5, the median 91.8. All 200 are single-chain models
   of 56 to 1,018 residues (median 210) from 186 Foldseek clusters. **Exclusion reasons: none**;
   the exclusions table is empty and is kept for its schema. One training shard of 200 models.
-  The parse took 0.15 to 0.62 s per model (median 0.23 s, `provenance.parquet`), with DSSP 4.0.4;
-  see [docs/OPERATIONS.md](../docs/OPERATIONS.md#secondary-structure-dssp) for the DSSP 4.5.8 of
-  `environment.yml`.
-- **Workspace**: 60 MB, of which 48 MB are the CIF files.
+  The parse took 0.09 to 0.40 s per model (median 0.14 s, `provenance.parquet`), with the DSSP
+  4.5.8 of `environment.yml` and its small compound dictionary (see
+  [docs/OPERATIONS.md](../docs/OPERATIONS.md#secondary-structure-dssp)).
+- **Workspace**: 58 MB, of which 48 MB are the CIF files.
 
 **Split.** The cluster assignment covers the whole universe (seed 20261030, fractions
 0.90/0.05/0.05, 55 strata):
@@ -202,10 +197,8 @@ code writes, that they agree with the manifests and that they hold no absolute h
 `pae/` comes from a separate batch of the first 10 models of the universe (`global_rank` 1-10,
 all of them also in the 200 above), run with `afdb batch prepare --count 10`, `afdb batch run`
 and `afdb batch pae --yes` (see [docs/OPERATIONS.md](../docs/OPERATIONS.md#pae-optional-step-4));
-the 200-model demo did not download PAE. Its PAE files were downloaded by development version
-0.1.0; `step4c_pae_metadata.csv` was regenerated from them with the code of this repository by an
-offline `afdb batch pae --yes` that served the stored files to the downloader instead of
-AlphaFold DB.
+the 200-model demo did not download PAE. Its 10 PAE files were downloaded from AlphaFold DB on
+2026-11-12 with the code of this repository.
 
 `step4c_pae_metadata.csv` is the CSV export of `data/parquet/step4c_pae_metadata.parquet`: one row
 per model of the batch, every column of the table except the two per-residue profiles
