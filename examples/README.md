@@ -97,7 +97,9 @@ before `afdb batch run`; the other rows are those of the regeneration.
   of 70 (`LOW_MODEL_PLDDT`): the lowest is 72.5, the median 91.8. All 200 are single-chain models
   of 56 to 1,018 residues (median 210) from 186 Foldseek clusters. **Exclusion reasons: none**;
   the exclusions table is empty and is kept for its schema. One training shard of 200 models.
-  The parse took 0.15 to 0.62 s per model (median 0.23 s, `provenance.parquet`).
+  The parse took 0.15 to 0.62 s per model (median 0.23 s, `provenance.parquet`), with DSSP 4.0.4;
+  see [docs/OPERATIONS.md](../docs/OPERATIONS.md#secondary-structure-dssp) for the DSSP 4.5.8 of
+  `environment.yml`.
 - **Workspace**: 60 MB, of which 48 MB are the CIF files.
 
 **Split.** The cluster assignment covers the whole universe (seed 20261030, fractions

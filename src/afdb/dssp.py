@@ -10,15 +10,25 @@ are helix H+G+I, strand E+B and coil (the rest).
 
 DSSP is metadata, not a filter: a model on which DSSP fails keeps its parse status, with null
 dssp_ss8 and fractions and a dssp_status other than OK (see STATUSES).
+
+libcifpp, the library behind mkdssp, reads the compound of every residue type from
+components.cif in its data directory. The conda-forge builds ship the whole Chemical Component
+Dictionary there (about 500 MB), and mkdssp opens it once per residue type: more than a second
+per model. They also ship ccd-subset.cif, with the 20 standard amino acids. By default mkdssp
+runs with a private data directory in which that subset is components.cif (see
+small_dictionary_dir): the same output in about a tenth of the time. A model on which that run
+fails or does not align is run again with the full dictionary before it counts as a failure.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -28,7 +38,11 @@ from .config import ConfigurationError
 DEFAULT_EXECUTABLE = "mkdssp"
 DEFAULT_TIMEOUT_SECONDS = 120.0
 MINIMUM_MAJOR_VERSION = 4
-CONFIG_KEYS = ("enabled", "executable", "timeout_seconds")
+CONFIG_KEYS = ("enabled", "executable", "timeout_seconds", "small_compound_dictionary")
+# libcifpp data directory: the environment variable that selects it and the files in it.
+DATA_DIR_VARIABLE = "LIBCIFPP_DATA_DIR"
+COMPOUND_DICTIONARY = "components.cif"
+COMPOUND_SUBSET = "ccd-subset.cif"
 SS8_CODES = "HGIEBTS-"
 HELIX, STRAND = frozenset("HGI"), frozenset("EB")
 # Column 17 of the classic DSSP format -> 8-state code.
@@ -54,9 +68,10 @@ MODEL_FIELDS = (
 def settings(config: Mapping[str, Any]) -> dict[str, Any]:
     """The dssp block of a step3_parse config, resolved once before the workers start.
 
-    Optional keys: enabled (default true), executable (default mkdssp, looked up on PATH) and
-    timeout_seconds per model (default 120). With DSSP enabled, an executable that is missing,
-    does not run or is older than version 4 is a configuration error.
+    Optional keys: enabled (default true), executable (default mkdssp, looked up on PATH),
+    timeout_seconds per model (default 120) and small_compound_dictionary (default true: run
+    mkdssp with the small compound dictionary when its libcifpp ships one). With DSSP enabled, an
+    executable that is missing, does not run or is older than version 4 is a configuration error.
     """
     block = config.get("dssp")
     block = {} if block is None else block
@@ -76,6 +91,9 @@ def settings(config: Mapping[str, Any]) -> dict[str, Any]:
         raise ConfigurationError(f"dssp.executable must be a command name or path: {executable!r}")
     if type(timeout) not in (int, float) or not timeout > 0:
         raise ConfigurationError(f"dssp.timeout_seconds must be a positive number: {timeout!r}")
+    small = block.get("small_compound_dictionary", True)
+    if type(small) is not bool:
+        raise ConfigurationError(f"dssp.small_compound_dictionary must be true or false: {small!r}")
     found = shutil.which(executable)
     if found is None:
         raise ConfigurationError(
@@ -89,7 +107,48 @@ def settings(config: Mapping[str, Any]) -> dict[str, Any]:
         "executable": found,
         "version": executable_version(found),
         "timeout_seconds": float(timeout),
+        "data_dir": small_dictionary_dir(found) if small else None,
     }
+
+
+def small_dictionary_dir(executable: str) -> str | None:
+    """A libcifpp data directory whose components.cif is the small subset; None if not applicable.
+
+    The source is LIBCIFPP_DATA_DIR or, without it, share/libcifpp next to the executable's bin
+    directory. It applies only when the source holds both components.cif and ccd-subset.cif. The
+    directory is made once per source under the temporary directory, owned by this user, with
+    symbolic links to the files of the source (mmCIF dictionaries included); it is safe to make
+    it from several processes at once.
+    """
+    source = Path(
+        os.environ.get(DATA_DIR_VARIABLE) or Path(executable).resolve().parent.parent / "share/libcifpp"
+    )
+    if not (source / COMPOUND_DICTIONARY).is_file() or not (source / COMPOUND_SUBSET).is_file():
+        return None
+    source = source.resolve()
+    digest = hashlib.sha256(str(source).encode()).hexdigest()[:16]
+    target = Path(tempfile.gettempdir()) / f"afdb-libcifpp-{os.getuid()}-{digest}"
+    try:
+        target.mkdir(mode=0o700, exist_ok=True)
+        if target.is_symlink() or target.stat().st_uid != os.getuid():
+            return None
+        links = {
+            path.name: path
+            for path in source.iterdir()
+            if path.name not in (COMPOUND_DICTIONARY, f"{COMPOUND_DICTIONARY}.gz")
+        }
+        links[COMPOUND_DICTIONARY] = source / COMPOUND_SUBSET
+        for name, destination in links.items():
+            link = target / name
+            if link.is_symlink() and Path(os.readlink(link)) == destination:
+                continue
+            temporary = target / f".{name}.{os.getpid()}"
+            temporary.unlink(missing_ok=True)
+            temporary.symlink_to(destination)
+            os.replace(temporary, link)
+    except OSError:
+        return None
+    return str(target)
 
 
 def executable_version(executable: str) -> str:
@@ -178,11 +237,26 @@ def assign(
 ) -> tuple[str | None, dict[str, Any]]:
     """(dssp_ss8, model fields) of one parsed model; dssp comes from settings(), None = disabled.
 
-    A failure is reported on stderr and gives a null string and null fractions.
+    A failure is reported on stderr and gives a null string and null fractions. With the small
+    compound dictionary (dssp["data_dir"]), a run that fails or does not align is repeated with
+    the full dictionary of the environment, so the small one can only make DSSP faster.
     """
     if not dssp or not dssp.get("enabled"):
         return None, model_fields("DISABLED", None)
     version = dssp["version"]
+    data_dir = dssp.get("data_dir")
+    codes, status, detail = _run(cif_path, residues, dssp, data_dir)
+    if codes is None and data_dir is not None and status != "TIMEOUT":
+        codes, status, detail = _run(cif_path, residues, dssp, None)
+    if codes is None:
+        return _failure(cif_path, status, version, detail)
+    return codes, model_fields("OK", version, codes)
+
+
+def _run(
+    cif_path: Path, residues: Sequence[Mapping[str, Any]], dssp: Mapping[str, Any], data_dir: str | None
+) -> tuple[str | None, str, str]:
+    """(dssp_ss8, status, failure detail) of one mkdssp run; data_dir replaces LIBCIFPP_DATA_DIR."""
     try:
         done = subprocess.run(
             [dssp["executable"], "--output-format", "dssp", str(cif_path)],
@@ -191,24 +265,20 @@ def assign(
             encoding="utf-8",
             errors="replace",
             timeout=dssp["timeout_seconds"],
+            env=None if data_dir is None else {**os.environ, DATA_DIR_VARIABLE: data_dir},
         )
     except subprocess.TimeoutExpired:
-        return _failure(cif_path, "TIMEOUT", version, f"no result after {dssp['timeout_seconds']:g} s")
+        return None, "TIMEOUT", f"no result after {dssp['timeout_seconds']:g} s"
     except (OSError, subprocess.SubprocessError) as exc:
-        return _failure(cif_path, "FAILED", version, str(exc))
+        return None, "FAILED", str(exc)
     if done.returncode != 0:
         message = " ".join(done.stderr.split())[:300]
-        return _failure(cif_path, "FAILED", version, f"exit {done.returncode}: {message}")
+        return None, "FAILED", f"exit {done.returncode}: {message}"
     records = classic_records(done.stdout)
     codes = align(records, residues)
     if codes is None:
-        return _failure(
-            cif_path,
-            "UNALIGNED",
-            version,
-            f"{len(records)} DSSP residues for {len(residues)} parsed residues",
-        )
-    return codes, model_fields("OK", version, codes)
+        return None, "UNALIGNED", f"{len(records)} DSSP residues for {len(residues)} parsed residues"
+    return codes, "OK", ""
 
 
 def _failure(cif_path: Path, status: str, version: str, detail: str) -> tuple[None, dict[str, Any]]:

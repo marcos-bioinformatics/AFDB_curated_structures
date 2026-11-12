@@ -288,6 +288,64 @@ def test_missing_or_old_dssp_is_a_configuration_error(tmp_path: Path) -> None:
     assert dssp.settings({"dssp": {"enabled": False, "executable": missing}}) == {"enabled": False}
 
 
+def test_small_compound_dictionary_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """mkdssp gets a libcifpp data directory whose components.cif is the small subset."""
+    source = tmp_path / "libcifpp"
+    source.mkdir()
+    for name in ("components.cif", "components.cif.gz", "ccd-subset.cif", "mmcif_pdbx.dic"):
+        (source / name).write_text(name, encoding="utf-8")
+    (tmp_path / "tmp").mkdir()
+    monkeypatch.setenv(dssp.DATA_DIR_VARIABLE, str(source))
+    monkeypatch.setattr(dssp.tempfile, "gettempdir", lambda: str(tmp_path / "tmp"))
+    made = dssp.small_dictionary_dir("/usr/bin/mkdssp")
+    assert made is not None and Path(made).parent == tmp_path / "tmp"
+    assert (Path(made) / "components.cif").read_text(encoding="utf-8") == "ccd-subset.cif"
+    assert (Path(made) / "mmcif_pdbx.dic").read_text(encoding="utf-8") == "mmcif_pdbx.dic"
+    assert not (Path(made) / "components.cif.gz").exists()
+    assert dssp.small_dictionary_dir("/usr/bin/mkdssp") == made  # made once, reused
+    # Without the variable, the data directory is share/libcifpp next to the executable's bin.
+    monkeypatch.delenv(dssp.DATA_DIR_VARIABLE)
+    shared = tmp_path / "prefix/share/libcifpp"
+    shared.mkdir(parents=True)
+    for name in ("components.cif", "ccd-subset.cif"):
+        (shared / name).write_text(name, encoding="utf-8")
+    by_prefix = dssp.small_dictionary_dir(str(tmp_path / "prefix/bin/mkdssp"))
+    assert by_prefix is not None and by_prefix != made
+    # It applies only when the data directory ships both the dictionary and its subset.
+    (shared / "ccd-subset.cif").unlink()
+    assert dssp.small_dictionary_dir(str(tmp_path / "prefix/bin/mkdssp")) is None
+
+    version = _executable(tmp_path / "mkdssp", 'echo "mkdssp version 4.5.8"\n')
+    assert (
+        dssp.settings({"dssp": {"executable": str(version), "small_compound_dictionary": False}})["data_dir"]
+        is None
+    )
+    with pytest.raises(ConfigurationError, match="small_compound_dictionary must be true or false"):
+        dssp.settings({"dssp": {"executable": str(version), "small_compound_dictionary": "yes"}})
+
+
+def test_a_failure_with_the_small_dictionary_is_run_again_with_the_full_one(
+    tmp_path: Path, mkdssp: dict
+) -> None:
+    log = tmp_path / "data_dirs.log"
+    small = tmp_path / "small"
+    # Fails whenever it is given the small data directory; otherwise it is the real mkdssp.
+    picky = _executable(
+        tmp_path / "picky-mkdssp",
+        f'echo "${{{dssp.DATA_DIR_VARIABLE}:-default}}" >> "{log}"\n'
+        f'[ "${dssp.DATA_DIR_VARIABLE}" = "{small}" ] && {{ echo "compound not found" >&2; exit 1; }}\n'
+        f'exec "{mkdssp["executable"]}" "$@"\n',
+    )
+    path = DATA / "AF-K5DDD0-F1-model_v6.cif.gz"
+    reference, _ = parse_cif(path, _record("AF-K5DDD0-F1", 45), QC, dssp={**mkdssp, "data_dir": None})
+    settings = {**mkdssp, "executable": str(picky), "data_dir": str(small)}
+    scalar, backbone = parse_cif(path, _record("AF-K5DDD0-F1", 45), QC, dssp=settings)
+    assert scalar["dssp_status"] == "OK" and backbone["dssp_ss8"] is not None
+    assert [scalar[name] for name in FRACTIONS] == [reference[name] for name in FRACTIONS]
+    runs = log.read_text(encoding="utf-8").split()
+    assert len(runs) == 2 and runs[0] == str(small) and runs[1] != str(small)
+
+
 def test_a_model_over_the_timeout_gets_null_fields(tmp_path: Path, mkdssp: dict) -> None:
     slow = _executable(tmp_path / "slow-mkdssp", "exec sleep 10\n")
     path = DATA / "AF-K5DDD0-F1-model_v6.cif.gz"

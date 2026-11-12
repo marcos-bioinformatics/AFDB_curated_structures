@@ -244,6 +244,25 @@ is the sum of the three ranges plus the local contacts `3 <= s <= 5`. Pairs on d
 count as long range. Earlier development versions named `6 <= s <= 11` `medium_range`,
 `s >= 12` `long_range` and `s >= 24` `very_long_range`.
 
+## Secondary structure (DSSP)
+
+The parse runs `mkdssp` (DSSP 4 or later) once per model; the `dssp` block of
+`config/step3_parse.yaml` sets `enabled`, `executable`, `timeout_seconds` and
+`small_compound_dictionary`. DSSP is metadata, not a filter: a model on which it fails keeps its
+parse status, with null DSSP fields and a `dssp_status` other than `OK`.
+
+`mkdssp` is the largest cost of the parse, and how large depends on the build. The conda-forge
+builds (the DSSP 4.5.8 of `environment.yml`) ship the whole Chemical Component Dictionary, about
+500 MB, and open it once per residue type: about 1.2 s per model. With
+`small_compound_dictionary: true` (the default) the parse gives `mkdssp` a private data directory
+(`afdb-libcifpp-*` under the temporary directory, symbolic links only) in which the dictionary is
+the subset of the 20 standard amino acids that the same builds ship: about 0.1 s per model, with
+the same output. On the 477 downloaded models of a 500-model test batch every DSSP string and
+fraction was identical, and the parse with 8 workers took 36 s instead of 258 s. A model whose
+run with the small dictionary fails or does not align is run again with the full one before it
+counts as a DSSP failure. A build that does not ship the subset (for example the Debian package,
+DSSP 4.0.4, about 0.2 s per model) runs unchanged.
+
 ## Resume and retry
 
 - **Download** always resumes from its SQLite state (`state/step3b/full_download_state.sqlite`):
