@@ -61,8 +61,7 @@ def test_qc_ranges_set_the_intrachain_breaks_and_default_to_the_previous_values(
     )
     # A CA-CA range below the 3.8 A of a peptide bond breaks every link.
     strict, strict_backbone = _parsed(model_id, {**PRODUCTION_QC, "ca_ca_max_warning": 3.0})
-    assert strict["n_intrachain_ca_ca_breaks"] == REAL[model_id] - 1
-    assert strict["ca_ca_warning_outlier_count"] == REAL[model_id] - 1
+    assert strict["n_intrachain_ca_ca_breaks"] == strict["n_intrachain_breaks_union"] == REAL[model_id] - 1
     assert "INTRACHAIN_BREAKS" in strict["parse_reason_codes"]
     assert strict["parse_status"] == "PARSED_WITH_WARNINGS"
     assert len(set(strict_backbone["segment_ids"])) == REAL[model_id]

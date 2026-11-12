@@ -125,27 +125,27 @@ def test_shard_schemas_do_not_depend_on_the_row_order(tmp_path: Path, records: d
     assert mixed[0][1] == parsed[0][1]
 
 
-def test_a_metric_only_later_models_have_is_kept(tmp_path: Path) -> None:
-    # A global QA alias is a key only of the models whose CIF has that metric (ipTM and pDockQ
-    # of 4 of the 200 models of a golden batch shard, none of them its first model).
-    def row(model_id: str, **qa: float) -> dict:
+def test_a_column_only_later_rows_have_is_kept(tmp_path: Path) -> None:
+    # Every parsed model has the same keys, but the writer takes rows of any layout: a key only
+    # a later row has is a column, null for the other rows, whatever row comes first.
+    def row(model_id: str, **extra: float) -> dict:
         return {
             "model_id": model_id,
             "qa_global_plddt": 90.0,
-            **qa,
+            **extra,
             "parse_status": "PARSED_OK",
             "model_schema_version": MODEL_SCHEMA_VERSION,
         }
 
-    rows = [row("AF-QA-F1"), row("AF-QB-F1", qa_global_iptm=0.81, qa_global_pdockq=0.42), row("AF-QC-F1")]
+    rows = [row("AF-QA-F1"), row("AF-QB-F1", metric_x=0.81, metric_y=0.42), row("AF-QC-F1")]
     tables = []
     for name, order in (("first", rows), ("reversed", rows[::-1])):
         atomic_parquet(order, tmp_path / f"part-{name}.parquet")
         tables.append(pq.read_table(tmp_path / f"part-{name}.parquet").sort_by("model_id"))
     assert tables[0].schema == tables[1].schema
     assert tables[0].column_names == list(rows[1])
-    assert tables[0].column("qa_global_iptm").to_pylist() == [None, 0.81, None]
-    assert tables[1].column("qa_global_pdockq").to_pylist() == [None, 0.42, None]
+    assert tables[0].column("metric_x").to_pylist() == [None, 0.81, None]
+    assert tables[1].column("metric_y").to_pylist() == [None, 0.42, None]
 
 
 def test_consolidated_columns_do_not_depend_on_the_shard_order(tmp_path: Path, records: dict) -> None:

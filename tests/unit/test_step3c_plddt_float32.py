@@ -148,11 +148,12 @@ def test_modelcif_local_plddt_is_written_as_ordered_float32_list(tmp_path: Path)
     backbone = pd.read_parquet(backbone_path).iloc[0]
     model = pd.read_parquet(result["model_path"]).iloc[0]
     observed = np.asarray(backbone.plddt, dtype=np.float32)
-    assert model.plddt_source == "modelcif_local"
-    assert model.backbone_schema_version == BACKBONE_SCHEMA_VERSION
+    assert backbone.backbone_schema_version == BACKBONE_SCHEMA_VERSION
+    assert model.model_schema_version == MODEL_SCHEMA_VERSION
     assert len(observed) == record["model_length"]
     assert backbone.label_seq_ids.tolist() == [1, 2, 3]
     assert np.all((observed >= 0) & (observed <= 100))
+    # The B-factors are 1.00: these are the local pLDDT values of the ModelCIF QA metrics.
     np.testing.assert_allclose(observed, EXPECTED_PLDDT, rtol=0, atol=1e-5)
 
     reconstructed = plddt_summary(observed, backbone.chain_ids.tolist())

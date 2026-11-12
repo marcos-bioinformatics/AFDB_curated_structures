@@ -30,7 +30,6 @@ def test_parse_batch_writes_both_shard_types_to_canonical_layout(tmp_path, monke
                 **local,
                 "parse_status": "PARSED_OK",
                 "parse_elapsed_seconds": 0.01,
-                "n_atoms": 4,
                 "n_coordinate_residues": 1,
             },
             {"model_id": local["model_id"], "backbone_schema_version": BACKBONE_SCHEMA_VERSION},

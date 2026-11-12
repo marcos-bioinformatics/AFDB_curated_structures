@@ -38,7 +38,7 @@ from .geometry import (
     clean,
     compactness,
     extract_modelcif_metadata,
-    pipe,
+    modelcif_identity,
     plddt_local_map,
     plddt_summary,
 )
@@ -68,7 +68,24 @@ DSSP_ARROW_TYPES = {
     "dssp_status": pa.string(),
     "dssp_version": pa.string(),
 }
-MODEL_RE = re.compile(r"^AF-(?P<accession>.+)-F(?P<fragment>[1-9][0-9]*)$")
+MODEL_RE = re.compile(r"^AF-(?P<accession>.+)-F[1-9][0-9]*$")
+# The columns a model metadata row takes from the file inventory (build_inventory): the model
+# record, where its CIF file was looked for and found (run provenance: afdb.export moves the
+# paths to final/provenance.parquet), whether it exists, its sha256 and its download state. The
+# parse state and the run metrics read the inventory's storage_format and file_size_bytes.
+INVENTORY_COLUMNS = (
+    *MODEL_RECORD_FIELDS,
+    "expected_raw_path",
+    "discovered_path",
+    "file_exists",
+    "file_sha256",
+    "download_state",
+)
+
+
+def inventory_fields(local: dict[str, Any]) -> dict[str, Any]:
+    """The INVENTORY_COLUMNS of a parse task row (an inventory row), those it has."""
+    return {name: local[name] for name in INVENTORY_COLUMNS if name in local}
 
 
 def coordinate_arrow_type(dtype: str = DEFAULT_COORDINATE_DTYPE) -> pa.DataType:
@@ -156,9 +173,7 @@ def _shard_columns(layouts) -> list[str]:
 
     The widest layout leads, then the columns only narrower ones hold: a parsed model's row has
     every key of a PARSE_FAILED row but error_type and error_message, so a shard keeps the parsed
-    models' column order whatever model comes first. Parsed rows differ too: a global QA alias
-    (qa_global_iptm, say) is a key only of the models whose CIF has that metric. Ties are broken
-    by the column names.
+    models' column order whatever model comes first. Ties are broken by the column names.
     """
     distinct = sorted({tuple(keys) for keys in layouts}, key=lambda keys: (-len(keys), keys))
     return list(dict.fromkeys(name for keys in distinct for name in keys))
@@ -179,10 +194,9 @@ def atomic_parquet(rows, path: Path, compression="zstd", coordinate_dtype=DEFAUL
 
     def write(tmp):
         # The columns of every row, not of the first one only (Table.from_pylist): a shard whose
-        # first model failed to parse lost the metric columns of all its other models, and one
-        # whose first model had no ipTM lost the qa_global_iptm of the others. A key a row lacks
-        # is null; the types are inferred from all the rows, as before, but for the per-residue
-        # pLDDT, the coordinates and the DSSP fields, which have their own.
+        # first model failed to parse lost the metric columns of all its other models. A key a
+        # row lacks is null; the types are inferred from all the rows, as before, but for the
+        # per-residue pLDDT, the coordinates and the DSSP fields, which have their own.
         names = _shard_columns(rows)
         arrays = [pa.array([row.get(name) for row in rows], type=types.get(name)) for name in names]
         pq.write_table(pa.Table.from_arrays(arrays, names=names), tmp, compression=compression)
@@ -337,31 +351,23 @@ def scan_backbone_shards(paths) -> dict[str, Any]:
     return {"rows": rows, "schema_versions": versions}
 
 
-# Model ID-derived fields, set at consolidation.
-def derived_id(model_id, accession):
+# Model ID-derived field, set at consolidation.
+def model_id_pattern_valid(model_id, accession) -> bool:
+    """model_id is AF-<accession>-F<n> with the model's own accession."""
     match = MODEL_RE.fullmatch(str(model_id))
-    if not match:
-        return {
-            "is_opaque": True,
-            "model_id_pattern_valid": False,
-            "model_fragment_ordinal": None,
-            "is_f1_model": None,
-        }
-    fragment = int(match.group("fragment"))
-    valid = accession is not None and not pd.isna(accession) and match.group("accession") == str(accession)
-    return {
-        "is_opaque": False,
-        "model_id_pattern_valid": bool(valid),
-        "model_fragment_ordinal": fragment,
-        "is_f1_model": fragment == 1,
-    }
+    return bool(
+        match
+        and accession is not None
+        and not pd.isna(accession)
+        and match.group("accession") == str(accession)
+    )
 
 
 def derive_model_fields(frame: pd.DataFrame) -> pd.DataFrame:
     out = frame.copy()
-    derived = [derived_id(mid, acc) for mid, acc in zip(out.model_id, out.accession, strict=True)]
-    for key in ["is_opaque", "model_id_pattern_valid", "model_fragment_ordinal", "is_f1_model"]:
-        out[key] = [x[key] for x in derived]
+    out["model_id_pattern_valid"] = [
+        model_id_pattern_valid(mid, acc) for mid, acc in zip(out.model_id, out.accession, strict=True)
+    ]
     return out
 
 
@@ -385,35 +391,24 @@ def alt_rank(value: str | None):
 
 
 def extract_residues(block) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """The polymer residues of the atom sites, one atom per residue and atom name, and the model
+    metadata columns they give (raises ATOM_SITE_MISSING without atom sites)."""
     rows = category_rows(block, "_atom_site.")
     chosen = {}
-    all_alt = hydrogen = nan_count = inf_count = zero_occ = 0
-    occupancies = []
-    duplicate_atom = 0
-    nonpoly_res = set()
-    water = set()
+    nan_count = inf_count = 0
     model_ids = set()
-    auth_chains = []
     for row in rows:
         model = row.get("pdbx_PDB_model_num") or "1"
         model_ids.add(model)
-        element = (row.get("type_symbol") or "").upper()
-        hydrogen += element in {"H", "D"}
         occ = as_float(row.get("occupancy"))
-        occupancies.append(occ)
-        zero_occ += math.isfinite(occ) and occ == 0
         xyz = [as_float(row.get("Cartn_x")), as_float(row.get("Cartn_y")), as_float(row.get("Cartn_z"))]
         nan_count += sum(math.isnan(x) for x in xyz)
         inf_count += sum(math.isinf(x) for x in xyz)
         alt = row.get("label_alt_id")
-        all_alt += bool(alt)
         label_seq = row.get("label_seq_id")
         comp = row.get("label_comp_id") or "UNK"
         chain = row.get("label_asym_id") or ""
-        auth_chains.append(row.get("auth_asym_id"))
-        if label_seq is None:
-            key = (model, chain, row.get("auth_seq_id"), comp)
-            (water if comp in {"HOH", "WAT", "DOD"} else nonpoly_res).add(key)
+        if label_seq is None:  # water and other non-polymer residues
             continue
         try:
             label_seq_i = int(label_seq)
@@ -435,10 +430,8 @@ def extract_residues(block) -> tuple[list[dict[str, Any]], dict[str, Any]]:
             "occ": occ,
             "coord": xyz,
             "biso": as_float(row.get("B_iso_or_equiv")),
-            "element": element,
         }
         if atom_key in chosen:
-            duplicate_atom += 1
             old = chosen[atom_key]
             old_occ = old["occ"] if math.isfinite(old["occ"]) else -1
             new_occ = occ if math.isfinite(occ) else -1
@@ -449,9 +442,9 @@ def extract_residues(block) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     grouped = defaultdict(list)
     for atom in chosen.values():
         grouped[(atom["model"], atom["chain"], atom["label_seq"], atom["ins"])].append(atom)
-    local_qa, qa_name = plddt_local_map(block)
+    # The per-residue pLDDT: the local pLDDT of the ModelCIF QA metrics, else the CA B-factor.
+    local_qa = plddt_local_map(block)
     residues = []
-    affected_alt = set()
 
     def residue_sort(item):
         model = str(item[0][0])
@@ -465,11 +458,7 @@ def extract_residues(block) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         model, chain, label_seq, ins = key
         names = {a["atom"]: a for a in atoms}
         ca = names.get("CA")
-        for atom in atoms:
-            if atom["alt"]:
-                affected_alt.add(key)
         qa = local_qa.get((str(model), chain, label_seq))
-        biso = ca["biso"] if ca else float("nan")
         residues.append(
             {
                 "model": str(model),
@@ -484,56 +473,21 @@ def extract_residues(block) -> tuple[list[dict[str, Any]], dict[str, Any]]:
                 "CA": names.get("CA", {}).get("coord"),
                 "C": names.get("C", {}).get("coord"),
                 "O": names.get("O", {}).get("coord"),
-                "qa_plddt": qa,
-                "biso_plddt": biso,
-                "plddt": qa if qa is not None else biso,
-                "atom_count": len(atoms),
+                "plddt": qa if qa is not None else (ca["biso"] if ca else float("nan")),
             }
         )
+    if not rows:
+        raise ValueError("ATOM_SITE_MISSING")
     scalar = {
-        "n_atom_site_rows": len(rows),
-        "n_atoms": len(chosen),
-        "n_hydrogen_atoms": hydrogen,
         "n_models": len(model_ids),
-        "model_numbers_pipe": pipe(sorted(model_ids)),
         "n_chains": len({(r["model"], r["chain"]) for r in residues}),
-        "n_polymer_chain_instances": len({(r["model"], r["chain"]) for r in residues}),
         "n_polymer_chains": len({r["chain"] for r in residues}),
-        "n_water_molecules": len(water),
-        "n_nonpolymer_residues": len(nonpoly_res),
         "n_polymer_residues": len(residues),
         "n_coordinate_residues": len(residues),
-        "n_standard_residues": sum(r["name"] in AA for r in residues),
-        "n_nonstandard_residues": sum(r["name"] not in AA and r["name"] != "UNK" for r in residues),
-        "n_unknown_residues": sum(r["letter"] == "X" for r in residues),
-        "n_altloc_atoms": all_alt,
-        "n_residues_with_altloc": len(affected_alt),
-        "n_altloc_atoms_discarded": duplicate_atom,
-        "n_residues_affected_by_altloc": len(affected_alt),
-        "altloc_policy_used": "highest_occupancy_then_lexical",
-        "occupancy_min": float(np.nanmin(occupancies)) if occupancies else None,
-        "occupancy_max": float(np.nanmax(occupancies)) if occupancies else None,
-        "occupancy_mean": float(np.nanmean(occupancies)) if occupancies else None,
-        "zero_occupancy_atoms": zero_occ,
         "coordinate_nan_count": nan_count,
         "coordinate_inf_count": inf_count,
-        "duplicate_atom_key_count": duplicate_atom,
-        # The residues are grouped by (model, chain, label_seq, ins): one residue per key.
-        "duplicate_residue_key_count": 0,
-        "auth_asym_ids_pipe": pipe(auth_chains),
     }
-    qa_vals = np.array([np.nan if r["qa_plddt"] is None else r["qa_plddt"] for r in residues], float)
-    bi_vals = np.array([r["biso_plddt"] for r in residues], float)
-    both = np.isfinite(qa_vals) & np.isfinite(bi_vals)
-    scalar["plddt_source"] = "modelcif_local" if np.isfinite(qa_vals).any() else "ca_b_iso_or_equiv"
-    scalar["qa_vs_biso_mean_abs_difference"] = (
-        float(np.abs(qa_vals[both] - bi_vals[both]).mean()) if both.any() else None
-    )
-    scalar["qa_vs_biso_max_abs_difference"] = (
-        float(np.abs(qa_vals[both] - bi_vals[both]).max()) if both.any() else None
-    )
     scalar.update(plddt_summary([r["plddt"] for r in residues], [r["chain"] for r in residues]))
-    scalar["qa_local_metric_name"] = qa_name
     return residues, scalar
 
 
@@ -570,30 +524,11 @@ def backbone_and_qc(residues: list[dict], qc: dict) -> tuple[dict, dict]:
     masks = [[int(r[x] is not None) for x in ["N", "CA", "C", "O"]] for r in residues]
     complete = [int(all(x)) for x in masks]
     n = len(residues)
-    per_chain = defaultdict(list)
-    for i, r in enumerate(residues):
-        per_chain[(r["model"], r["chain"])].append(i)
-    terminal = set()
-    for idx in per_chain.values():
-        terminal.update(idx[:1])
-        terminal.update(idx[-1:])
-    missing_any = [i for i, m in enumerate(complete) if not m]
     scalar = {
-        "n_residues_with_N": sum(m[0] for m in masks),
         "n_residues_with_CA": sum(m[1] for m in masks),
-        "n_residues_with_C": sum(m[2] for m in masks),
-        "n_residues_with_O": sum(m[3] for m in masks),
         "n_residues_with_NCACO": sum(complete),
         "backbone_complete_fraction": sum(complete) / n if n else 0,
-        "missing_N_count": n - sum(m[0] for m in masks),
-        "missing_CA_count": n - sum(m[1] for m in masks),
-        "missing_C_count": n - sum(m[2] for m in masks),
-        "missing_O_count": n - sum(m[3] for m in masks),
-        "internal_missing_backbone_count": sum(i not in terminal for i in missing_any),
-        "terminal_missing_backbone_count": sum(i in terminal for i in missing_any),
     }
-    for atom, index in zip(["N", "CA", "C", "O"], range(4), strict=True):
-        scalar[f"fraction_residues_with_{atom}"] = sum(m[index] for m in masks) / n if n else 0
     geom, phi, psi, omega, segments = backbone_metrics(
         residues,
         (qc.get("ca_ca_min_warning", CA_CA_RANGE[0]), qc.get("ca_ca_max_warning", CA_CA_RANGE[1])),
@@ -644,10 +579,6 @@ def comparison_status(expected, candidates):
     return "MATCH" if unique[0] == str(expected) else "MISMATCH"
 
 
-def status_bool(status):
-    return True if status == "MATCH" else (False if status == "MISMATCH" else None)
-
-
 def range_status(start, end, cif_start, cif_end):
     if clean(cif_start) is None and clean(cif_end) is None:
         return "NOT_AVAILABLE"
@@ -662,7 +593,8 @@ def range_status(start, end, cif_start, cif_end):
 def parse_cif(path: Path, local: dict[str, Any], qc: dict, dssp: dict | None = None) -> tuple[dict, dict]:
     """One CIF -> (model metadata row, backbone row); dssp holds afdb.dssp.settings (None: no DSSP).
 
-    A DSSP failure is not a parse warning: it leaves the parse status as it is.
+    docs/COLUMNS.md describes the columns of both rows. A DSSP failure is not a parse warning: it
+    leaves the parse status as it is.
     """
     started = time.monotonic()
     doc = read_document(path)
@@ -671,35 +603,19 @@ def parse_cif(path: Path, local: dict[str, Any], qc: dict, dssp: dict | None = N
     block = doc.sole_block()
     meta = extract_modelcif_metadata(block)
     residues, atoms = extract_residues(block)
-    if atoms["n_atom_site_rows"] < 1:
-        raise ValueError("ATOM_SITE_MISSING")
     if not residues:
         raise ValueError("POLYMER_RESIDUES_MISSING")
     backbone, metrics = backbone_and_qc(residues, qc)
     ss8, secondary = assign_dssp(path, residues, dssp)
     model_id = str(local["model_id"])
-    accession = str(local["accession"])
     coord_len = len(residues)
-    model_candidates = [meta.get("cif_entry_id"), meta.get("cif_struct_entry_id"), block.name]
-    dbcode = meta.get("cif_database_accession")
-    if dbcode and str(dbcode).startswith("AF-"):
-        model_candidates.append(dbcode)
-    model_status = comparison_status(model_id, model_candidates)
-    accession_status = comparison_status(
-        accession, [meta.get("cif_target_db_accession"), meta.get("target_reference_db_accession")]
-    )
-    seq_status = range_status(
-        local["model_start"],
-        local["model_end"],
-        meta.get("cif_target_seq_start"),
-        meta.get("cif_target_seq_end"),
-    )
-    n_models = int(atoms.get("n_models") or 0)
-    n_chains = int(atoms.get("n_polymer_chains") or 0)
-    n_entities = int(meta.get("n_polymer_entities") or 0)
-    is_multi = n_chains > 1
-    is_single = n_models == 1 and n_chains == 1
-    monomer = n_models == 1 and n_entities == 1 and n_chains == 1
+    cif_model_ids, cif_accession, cif_start, cif_end = modelcif_identity(block)
+    model_status = comparison_status(model_id, cif_model_ids)
+    accession_status = comparison_status(str(local["accession"]), [cif_accession])
+    seq_status = range_status(local["model_start"], local["model_end"], cif_start, cif_end)
+    n_models = atoms["n_models"]
+    n_chains = atoms["n_polymer_chains"]
+    monomer = n_models == 1 and meta["n_polymer_entities"] == 1 and n_chains == 1
     # The residues are not empty: there is at least one polymer chain.
     if n_models > 1:
         scope = "MULTI_MODEL"
@@ -717,52 +633,35 @@ def parse_cif(path: Path, local: dict[str, Any], qc: dict, dssp: dict | None = N
         reason.append("SEQUENCE_RANGE_MISMATCH")
     if coord_len != model_length:
         reason.append("COORDINATE_LENGTH_MISMATCH")
-    if metrics.get("n_intrachain_breaks_union", 0):
+    if metrics["n_intrachain_breaks_union"]:
         reason.append("INTRACHAIN_BREAKS")
-    if is_multi:
+    if n_chains > 1:
         reason.append("MULTICHAIN_MODEL")
     if n_models > 1:
         reason.append("MULTI_MODEL_CIF")
-    if not atoms.get("plddt_values_in_range", False):
+    if not atoms["plddt_values_in_range"]:
         reason.append("PLDDT_OUT_OF_RANGE")
-    canonical_len = meta.get("canonical_sequence_length")
+    canonical_len = meta["canonical_sequence_length"]
     scalar = {
-        **local,
+        **inventory_fields(local),
         **meta,
         **atoms,
         **metrics,
         **secondary,
-        "coordinate_sequence": "".join(r["letter"] for r in residues),
         "coordinate_sequence_length": coord_len,
         "model_id_comparison_status": model_status,
         "accession_comparison_status": accession_status,
         "sequence_range_comparison_status": seq_status,
-        "model_id_match": status_bool(model_status),
-        "accession_match": status_bool(accession_status),
-        "sequence_range_match": status_bool(seq_status),
-        "is_multichain_model": is_multi,
-        "is_single_polymer_chain_model": is_single,
         "structural_scope_class": scope,
         "monomer_candidate_strict": monomer,
-        "ca_count_minus_model_length": metrics["n_residues_with_CA"] - model_length,
-        "coordinate_length_minus_model_length": coord_len - model_length,
-        "canonical_length_minus_model_length": None
-        if canonical_len is None
-        else canonical_len - model_length,
-        "exact_ca_length_match": metrics["n_residues_with_CA"] == model_length,
         "exact_coordinate_length_match": coord_len == model_length,
         "exact_canonical_length_match": None if canonical_len is None else canonical_len == model_length,
-        "exact_sequence_length_match": None if canonical_len is None else canonical_len == model_length,
         "parse_status": "PARSED_WITH_WARNINGS" if reason else "PARSED_OK",
         "parse_warning_count": len(reason),
-        "parse_error_count": 0,
         "parse_reason_codes": "|".join(reason) if reason else "OK",
         "parse_elapsed_seconds": time.monotonic() - started,
-        "parser_version": PARSER_VERSION,
-        "gemmi_version": gemmi.__version__,
         "pipeline_version": PARSER_VERSION,
         "model_schema_version": MODEL_SCHEMA_VERSION,
-        "backbone_schema_version": BACKBONE_SCHEMA_VERSION,
     }
     backbone = {
         "model_id": model_id,
@@ -785,7 +684,7 @@ def parse_batch(task):
     model_rows = []
     backbones = []
     times = []
-    atoms = residues = input_bytes = 0
+    residues = input_bytes = 0
     # Error messages name the CIF relative to the batch root, not by its path on this machine.
     root_prefix = str(Path(task["root"])) + os.sep
     for local in task["rows"]:
@@ -798,17 +697,15 @@ def parse_batch(task):
             model_rows.append(scalar)
             backbones.append(backbone)
             times.append(float(scalar["parse_elapsed_seconds"]))
-            atoms += int(scalar["n_atoms"])
             residues += int(scalar["n_coordinate_residues"])
         except Exception as exc:
             elapsed = time.monotonic() - one
             times.append(elapsed)
             model_rows.append(
                 {
-                    **local,
+                    **inventory_fields(local),
                     "parse_status": "PARSE_FAILED",
                     "parse_warning_count": 0,
-                    "parse_error_count": 1,
                     "parse_reason_codes": type(exc).__name__,
                     "parse_elapsed_seconds": elapsed,
                     "error_type": type(exc).__name__,
@@ -816,8 +713,6 @@ def parse_batch(task):
                     "parsed_at_utc": datetime.now(UTC).isoformat(),
                     "pipeline_version": PARSER_VERSION,
                     "model_schema_version": MODEL_SCHEMA_VERSION,
-                    "backbone_schema_version": BACKBONE_SCHEMA_VERSION,
-                    "canonical_sequence_status": "PARSE_FAILED",
                 }
             )
     shard = str(task["shard_id"])
@@ -852,7 +747,6 @@ def parse_batch(task):
         "warn": statuses.count("PARSED_WITH_WARNINGS"),
         "fail": statuses.count("PARSE_FAILED"),
         "dssp_warnings": sum(r.get("dssp_status") in DSSP_WARNING_STATUSES for r in model_rows),
-        "atoms": atoms,
         "residues": residues,
         "input_bytes": input_bytes,
         "times": times,
@@ -920,7 +814,6 @@ def build_inventory(root: Path, config):
         expected_hash = None
         if chosen is not None and state.get("local_path") == str(chosen):
             expected_hash = state.get("sha256")
-        reason = "RAW_PRESENT" if chosen else "FILE_MISSING"
         size = chosen.stat().st_size if chosen else None
         file_hash = (
             str(expected_hash)
@@ -936,8 +829,6 @@ def build_inventory(root: Path, config):
             "file_size_bytes": size,
             "file_sha256": file_hash,
             "download_state": state.get("state") or "UNKNOWN",
-            "parse_required": chosen is not None,
-            "inventory_reason_code": reason,
         }
         rows.append(row)
         if chosen:
@@ -1028,7 +919,6 @@ def run_level(root: Path, frame, workers, models_per_shard, config, state, *, re
     times = [x for r in results for x in r["times"]]
     total = len(todo)
     residues = sum(r["residues"] for r in results)
-    atoms = sum(r["atoms"] for r in results)
     ibytes = sum(r["input_bytes"] for r in results)
     rss_by_pid = {
         pid: max(r["rss_bytes"] for r in results if r["worker_pid"] == pid)
@@ -1046,7 +936,6 @@ def run_level(root: Path, frame, workers, models_per_shard, config, state, *, re
         "wall_seconds": wall,
         "cif_per_second": total / wall,
         "residues_per_second": residues / wall,
-        "atoms_per_second": atoms / wall,
         "input_mib_per_second": ibytes / 2**20 / wall,
         "parse_p50_seconds": q[0],
         "parse_p90_seconds": q[1],
@@ -1077,10 +966,9 @@ def consolidate_full(root: Path, inventory, universe, *, refresh_companion_outpu
     if parsed.model_id.astype(str).duplicated(keep=False).any():
         raise RuntimeError("Step 3 parse full output: duplicate model_id in parse shards")
     parsed = parsed.sort_values("model_id")
-    missing = inventory[~inventory.file_exists].copy()
+    missing = inventory.loc[~inventory.file_exists, [c for c in INVENTORY_COLUMNS if c in inventory]].copy()
     missing["parse_status"] = "FILE_MISSING"
     missing["parse_warning_count"] = 0
-    missing["parse_error_count"] = 0
     missing["parse_reason_codes"] = "FILE_MISSING"
     missing["parsed_at_utc"] = utc()
     combined = derive_model_fields(
@@ -1096,8 +984,6 @@ def consolidate_full(root: Path, inventory, universe, *, refresh_companion_outpu
         raise RuntimeError(f"FULL_MODEL_SCHEMA_V{MODEL_SCHEMA_VERSION}_GATE")
     if expected_backbone and backbone["schema_versions"] != {BACKBONE_SCHEMA_VERSION}:
         raise RuntimeError(f"FULL_BACKBONE_SCHEMA_V{BACKBONE_SCHEMA_VERSION}_GATE")
-    # The CSV export leaves out the nested QA list (its JSON form stays).
-    scalar = combined.drop(columns=[c for c in ["qa_global_metrics"] if c in combined.columns])
     if backbone["rows"] != expected_backbone:
         raise RuntimeError("FULL_BACKBONE_OUTPUT_GATE")
     export_root = exports_dir(root)
@@ -1118,7 +1004,7 @@ def consolidate_full(root: Path, inventory, universe, *, refresh_companion_outpu
     if rebuild_final or not final_valid:
         write_parquet_with_universe(combined, metadata_path, universe)
     companion_outputs = (
-        (scalar, export_root / "step3c_model_metadata.csv"),
+        (combined, export_root / "step3c_model_metadata.csv"),
         (combined.head(100), export_root / "step3c_model_metadata_preview_100.csv"),
         (combined[combined.parse_status.eq("PARSE_FAILED")], export_root / "step3c_parse_failures.csv"),
         (

@@ -158,9 +158,10 @@ def test_torsions_are_nan_across_breaks_and_chain_ends() -> None:
     residues = _backbone(phi, psi, omega, label_seq=[1, 2, 3, 4, 5, 9, 10, 11, 12, 13, 14, 15])
     metrics, out_phi, out_psi, out_omega, segments = backbone_metrics(residues)
     assert metrics["n_intrachain_sequence_index_gaps"] == 1 and segments[5] != segments[4]
+    assert metrics["n_intrachain_breaks_union"] == 1 and metrics["fraction_in_largest_segment"] == 7 / 12
     assert np.isnan(out_psi[4]) and np.isnan(out_phi[5]) and np.isnan(out_omega[5])
     assert np.isfinite(out_psi[3]) and np.isfinite(out_psi[5]) and np.isfinite(out_phi[6])
-    assert metrics["n_phi"] == metrics["n_psi"] == metrics["n_omega"] == 12 - 2
+    assert [int(np.isfinite(x).sum()) for x in (out_phi, out_psi, out_omega)] == [12 - 2] * 3
     # Chain boundary between residues 6 and 7.
     chained = _backbone(phi, psi, omega, chains=["A"] * 6 + ["B"] * 6)
     _, out_phi, out_psi, out_omega, _ = backbone_metrics(chained)
@@ -291,7 +292,6 @@ def test_pca_extents_are_invariant_under_rotation() -> None:
             "ca_pca_extent_1",
             "ca_pca_extent_2",
             "ca_pca_extent_3",
-            "ca_pca_box_volume",
             "ca_max_pairwise_distance",
             "ca_radius_of_gyration",
             "ca_rg_normalized",
@@ -300,6 +300,7 @@ def test_pca_extents_are_invariant_under_rotation() -> None:
         assert all(out[key] == reference[key] for key in CONTACT_KEYS)
     assert reference["ca_pca_extent_1"] >= reference["ca_pca_extent_2"] >= reference["ca_pca_extent_3"]
     assert not {"bbox_x", "bbox_y", "bbox_z", "bbox_volume", "max_ca_extent"} & set(reference)
+    assert not {"ca_pca_box_volume", "mean_distance_to_centroid"} & set(reference)
 
 
 def test_pca_box_of_a_rotated_cuboid() -> None:
@@ -308,7 +309,6 @@ def test_pca_box_of_a_rotated_cuboid() -> None:
     assert [out["ca_pca_extent_1"], out["ca_pca_extent_2"], out["ca_pca_extent_3"]] == pytest.approx(
         [10, 6, 2]
     )
-    assert out["ca_pca_box_volume"] == pytest.approx(120)
     assert out["ca_max_pairwise_distance"] == pytest.approx(math.sqrt(100 + 36 + 4))
 
 

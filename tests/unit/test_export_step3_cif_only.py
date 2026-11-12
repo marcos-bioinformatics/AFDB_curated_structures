@@ -271,6 +271,21 @@ def test_outputs_contain_only_active_ids_and_identities(tmp_path: Path) -> None:
         assert sum(1 for _ in handle) - 1 == 2
 
 
+def test_the_active_metadata_leaves_out_the_failure_columns(tmp_path: Path) -> None:
+    # The parse writes error_type and error_message for its failures only: null for active models.
+    selection, models, backbone, _ = _inputs(tmp_path, ["PARSED_OK", "PARSE_FAILED"])
+    frame = pd.read_parquet(models)
+    frame["error_type"] = [None, "ValueError"]
+    frame["error_message"] = [None, "ATOM_SITE_MISSING"]
+    write_parquet_with_universe(frame, models, read_universe(models))
+    result = MODULE.export_cif_only(selection, models, backbone, tmp_path / "final")
+    full = pq.read_schema(result["full_parquet"]).names
+    assert not {f"cif_{name}" for name in MODULE.PARSE_FAILURE_COLUMNS} & set(full)
+    assert "cif_extra_model_scalar" in full
+    exclusions = pd.read_parquet(tmp_path / "final/cif_only_exclusions.parquet")
+    assert exclusions.model_id.tolist() == ["AF-P2-F1"] and exclusions.exclusion_stage.tolist() == ["parse"]
+
+
 @pytest.mark.parametrize(
     "statuses",
     [["PARSED_OK"] * 2, ["PARSED_OK", "FILE_MISSING"], ["PARSED_OK", "PARSED_WITH_WARNINGS", "PARSE_FAILED"]],

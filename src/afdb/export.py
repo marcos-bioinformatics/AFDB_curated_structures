@@ -150,6 +150,9 @@ PROVENANCE_COLUMNS = PROVENANCE_TIME_COLUMNS + PROVENANCE_PATH_COLUMNS
 # published either, if Step 3 metadata of those versions is exported again.
 LEGACY_PROVENANCE_COLUMNS = ("expected_gzip_path",)
 PROVENANCE_FILE = "provenance.parquet"
+# The columns of a failed parse only (afdb.parse.parse_batch): null for every active model, so
+# the active metadata leaves them out; the exclusions give the failures' error type and message.
+PARSE_FAILURE_COLUMNS = ("error_type", "error_message")
 PROVENANCE_SCHEMA = pa.schema(
     [("model_id", pa.string())]
     + [
@@ -373,7 +376,8 @@ def export_cif_only(
 ) -> dict[str, Any]:
     """Active (training) metadata and exclusions of the requested models.
 
-    Active: PARSED_OK with cif_plddt_mean >= min_model_plddt. Every other model is an exclusion
+    Active: PARSED_OK with cif_plddt_mean >= min_model_plddt (docs/COLUMNS.md describes the
+    columns of their metadata). Every other model is an exclusion
     with its stage (download, parse or training_policy) and reason. The download and parse
     states (the exact failure reasons) are download_state_path and parse_state_path, by default
     those of batch_root; a state named either way must exist.
@@ -412,9 +416,11 @@ def export_cif_only(
     low_plddt = frozenset(parsed_ok.model_id[parsed_ok.cif_plddt_mean < min_model_plddt].astype(str))
     # The run provenance goes to its own table (provenance_table), not to the published metadata.
     provenance = provenance_table(full_requested, batch_root if batch_root is not None else output_dir.parent)
-    run_columns = [f"cif_{name}" for name in (*PROVENANCE_COLUMNS, *LEGACY_PROVENANCE_COLUMNS)]
+    left_out = [
+        f"cif_{name}" for name in (*PROVENANCE_COLUMNS, *LEGACY_PROVENANCE_COLUMNS, *PARSE_FAILURE_COLUMNS)
+    ]
     active = parsed_ok.loc[~parsed_ok.model_id.astype(str).isin(low_plddt)].drop(
-        columns=[column for column in run_columns if column in parsed_ok]
+        columns=[column for column in left_out if column in parsed_ok]
     )
     active["final_status"] = "COMPLETE"
     active["warnings"] = ""
