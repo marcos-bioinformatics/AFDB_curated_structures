@@ -1,6 +1,17 @@
 # afdb-curated-structures
 
-About this project. afdb-curated-structures is an independent, personal project. The idea was inspired by the AlphaFold DB clusters paper (Barrio-Hernández et al., 2023). After reading it, I began exploring AlphaFold DB v6 and its Foldseek cluster manifests in R. That exploration led to the first concrete plan: work with a sensible number of Foldseek clusters, filter them, and take representatives from the filtered clusters, keeping only high-quality models. The idea grew over the summer of 2026. I then implemented it as a fuller version ready to share, with added features such as PAE extraction. The curation decisions are mine and draw on my experience preparing data to train models. Each change was checked against fixed reference runs and a test suite, so that the code does what the design asks.
+> **About this project.** afdb-curated-structures is an independent, personal
+> project. The idea was inspired by the AlphaFold DB clusters paper
+> (Barrio-Hernández et al., 2023). After reading it, I began exploring
+> AlphaFold DB v6 and its Foldseek cluster manifests in R. That exploration
+> led to the first concrete plan: work with a sensible number of Foldseek
+> clusters, filter them, and take representatives from the filtered clusters,
+> keeping only high-quality models. The idea grew over the summer of 2026.
+> I then implemented it as a fuller version ready to share,
+> with added features such as PAE extraction. The curation decisions are
+> mine and draw on my experience preparing data to train models. Each change was
+> checked against fixed
+> reference runs and a test suite, so that the code does what the design asks.
 
 A reproducible pipeline that builds a **non-redundant, high-quality set of
 training structures from AlphaFold DB v6**. It does not recluster AlphaFold DB:
