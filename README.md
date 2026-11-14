@@ -68,12 +68,16 @@ residues (10,925, 0.15 %). All of them are options or configuration values.
 | Demonstration batch ([examples/](examples/)) | 200 models requested, 200 active, 0 excluded; 3.3 min of download and about 1.5 min for the rest |
 | Tests | 349, offline, about 2 min |
 
-The universe is computed in full. The structures have only been downloaded and
-parsed in small batches (200 and 500 models): AlphaFold DB answers HTTP 429 to
-file-by-file downloads even at two connections, and at the measured rate of
-about one file per second the whole universe would take about three months. The
-pipeline is therefore published with a demonstration batch, not with the
-dataset.
+> **Downloading structures.** AlphaFold DB's EBI file server throttles
+> file-by-file downloads (HTTP 429 even at two connections), so the pipeline
+> does not rely on it for large selections. Instead, it writes the selected
+> entries as a list of paths in the AlphaFold Google Cloud Public Dataset
+> (`gs://public-datasets-deepmind-alphafold-v4`) and downloads them in
+> parallel with `gcloud storage cp --read-paths-from-stdin`, the bulk route
+> recommended by AlphaFold DB. Entries that are not in the v4 bucket fall
+> back to the EBI server with conservative concurrency and retries. A
+> demonstration batch is included so the pipeline can be tested without a
+> Google Cloud account.
 
 ## Pipeline
 
