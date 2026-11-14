@@ -50,7 +50,7 @@ From the AFDB clusters v6 files and the AlphaFold DB accession list:
 
 
 The thresholds should be selected by the user. A
-representative pLDDT above 90 (AlphaFold's "very high" band) and a member mean
+representative pLDDT above 90 and a member mean
 above 85 keep the clusters of high-quality models, and the per-model mean of at
 least 70 drops the poor members that a cluster mean can hide. In my case, The 40–1,200
 residue range leaves out the very large proteins, which are few (1,989 models
