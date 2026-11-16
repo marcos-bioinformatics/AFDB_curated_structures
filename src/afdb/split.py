@@ -23,7 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -67,6 +67,9 @@ FOLDSEEK_ARGS = ("--alignment-type", "1")
 # The fold_novel check: every candidate model aligned with every train model, no prefilter, no
 # E-value cut, and --max-seqs set to the number of targets (FOLD_NOVEL_SEARCHES, run_split).
 FOLDSEEK_EXHAUSTIVE_ARGS = ("--alignment-type", "1", "--exhaustive-search", "1", "-e", "inf")
+# Its hits file holds a row per candidate and train model (97 million rows, 3.1 GB, for 982
+# candidates): it is read in chunks of this many rows and reduced (exhaustive_hits).
+HITS_CHUNK_ROWS = 1_000_000
 # exhaustive: the fold_novel candidates go through that check; prefilter: the tiers rest on the
 # audit rounds alone (cheaper on very large audits, less sensitive).
 FOLD_NOVEL_SEARCHES = ("exhaustive", "prefilter")
@@ -273,15 +276,27 @@ def _easy_search(tool: str, name: str, work: Path, inputs: Sequence[str], argume
     return out
 
 
+def _empty_hits(columns: list[str]) -> pd.DataFrame:
+    return pd.DataFrame(
+        {column: pd.Series(dtype=object if column in ("query", "target") else float) for column in columns}
+    )
+
+
 def _read_hits(path: Path, columns: list[str]) -> pd.DataFrame:
     if path.stat().st_size == 0:
-        return pd.DataFrame(
-            {
-                column: pd.Series(dtype=object if column in ("query", "target") else float)
-                for column in columns
-            }
-        )
+        return _empty_hits(columns)
     return pd.read_csv(path, sep="\t", header=None, names=columns, dtype={"query": str, "target": str})
+
+
+def _read_hit_chunks(path: Path, columns: list[str], rows: int) -> Iterator[pd.DataFrame]:
+    """The hits file as _read_hits reads it, in chunks of `rows` rows, in file order."""
+    if path.stat().st_size == 0:
+        yield _empty_hits(columns)
+        return
+    with pd.read_csv(
+        path, sep="\t", header=None, names=columns, dtype={"query": str, "target": str}, chunksize=rows
+    ) as reader:
+        yield from reader
 
 
 def _best(hits: pd.DataFrame) -> pd.DataFrame:
@@ -307,6 +322,65 @@ def structure_hits(hits: pd.DataFrame, *, tm: float) -> pd.DataFrame:
     (max(qtmscore, ttmscore)) and leak: a structural hit, score >= tm."""
     score = np.maximum(hits.qtmscore, hits.ttmscore)
     return _best(hits.assign(score=score, leak=score >= tm))
+
+
+def _top(rows: pd.DataFrame) -> pd.DataFrame:
+    """The rows (query, target, score) of the best pair of each query, as similarity_to_train
+    ranks them: its highest score (every row when all its scores are null), then its first target."""
+    score = rows.groupby("query").score.transform("max")
+    rows = rows[(rows.score == score) | score.isna()]
+    return rows[rows.target == rows.groupby("query").target.transform("min")]
+
+
+def exhaustive_hits(
+    chunks: Iterable[pd.DataFrame],
+    queries: pd.DataFrame,
+    targets: pd.DataFrame,
+    *,
+    tm: float,
+    fold_tm: float,
+) -> dict[str, Any]:
+    """The Foldseek rows of the fold_novel check (query, target, qtmscore, ttmscore by model_id),
+    in chunks in file order, reduced to what reaches the outputs without holding every row:
+    hits, structure_hits of the rows of the pairs with a score >= tm (leakage_pairs.tsv) and of
+    the best pair of each query (similarity_to_train), the rows structure_hits would keep of the
+    whole file; pairs and pairs_at_fold_tm, the (query, target) pairs and those with a score >=
+    fold_tm; queries_at_fold_tm, the query models of the latter."""
+    query_ids, target_ids = pd.Index(pd.unique(queries.model_id)), pd.Index(pd.unique(targets.model_id))
+    # One byte per (query, target) pair of models: 1 the pair was found, 2 with a score >= fold_tm.
+    seen = np.zeros(len(query_ids) * len(target_ids), dtype=np.uint8)
+    columns = ["query", "target", "qtmscore", "ttmscore"]
+    kept, best, start, outside = [], None, 0, False
+    for chunk in chunks:
+        # Rows labelled by their position in the file, the order structure_hits keeps on equal scores.
+        rows = (
+            chunk[columns]
+            .set_axis(pd.RangeIndex(start, start + len(chunk)))
+            .assign(score=lambda frame: np.maximum(frame.qtmscore, frame.ttmscore))
+        )
+        start += len(chunk)
+        query, target = query_ids.get_indexer(rows["query"]), target_ids.get_indexer(rows.target)
+        inside = (query >= 0) & (target >= 0)
+        # Raised after the last chunk: an entry that is not an audited model comes first.
+        outside |= not inside.all()
+        pair = query[inside] * len(target_ids) + target[inside]
+        seen[pair] |= 1
+        seen[pair[(rows.score >= fold_tm).to_numpy()[inside]]] |= 2
+        # A pair below tm is never a leak and only its highest rows can be its best.
+        kept.append(rows[rows.score >= tm])
+        best = _top(rows) if best is None else _top(pd.concat([best, _top(rows)]))
+    if outside:
+        raise RuntimeFailure("the fold_novel check returned a pair outside its queries or targets")
+    rows = [frame for frame in [*kept, best] if frame is not None and not frame.empty]
+    rows = pd.concat(rows) if rows else _empty_hits(columns)
+    rows = rows[~rows.index.duplicated()].sort_index()
+    reached = (seen.reshape(len(query_ids), len(target_ids)) & 2).any(axis=1)
+    return {
+        "hits": structure_hits(rows[columns].reset_index(drop=True), tm=tm),
+        "pairs": int(np.count_nonzero(seen)),
+        "pairs_at_fold_tm": int(np.count_nonzero(seen & 2)),
+        "queries_at_fold_tm": query_ids[reached],
+    }
 
 
 def sequence_search(
@@ -340,10 +414,14 @@ def structure_search(
     threads: int,
     tm: float,
     exhaustive: bool = False,
-) -> pd.DataFrame:
+    fold_tm: float | None = None,
+) -> pd.DataFrame | dict[str, Any]:
     """Every Foldseek TM-align alignment of the queries against the targets (structure_hits):
     after the 3Di prefilter (FOLDSEEK_ARGS), or of every pair (exhaustive:
-    FOLDSEEK_EXHAUSTIVE_ARGS, --max-seqs the number of targets)."""
+    FOLDSEEK_EXHAUSTIVE_ARGS, --max-seqs the number of targets), read in chunks and reduced by
+    exhaustive_hits with fold_tm."""
+    if exhaustive and fold_tm is None:
+        raise ValueError("the exhaustive search needs fold_tm")
     arguments = (
         [*FOLDSEEK_EXHAUSTIVE_ARGS, "--max-seqs", str(max(len(targets), 1))]
         if exhaustive
@@ -358,13 +436,20 @@ def structure_search(
             names[f"{prefix}{index}"] = model_id
     arguments += ["--threads", str(threads), "--format-output", "query,target,qtmscore,ttmscore"]
     out = _easy_search(tool, "Foldseek", work, ("q", "t"), arguments)
-    hits = _read_hits(out, ["query", "target", "qtmscore", "ttmscore"])
-    # Entries are named after the links, plus _<chain> for multi-chain models.
-    for column in ("query", "target"):
-        hits[column] = hits[column].str.extract(r"^([qt]\d+)", expand=False).map(names)
-    if hits[["query", "target"]].isna().any().any():
-        raise RuntimeFailure("Foldseek returned entries that are not audited models")
-    return structure_hits(hits, tm=tm)
+    columns = ["query", "target", "qtmscore", "ttmscore"]
+
+    def model_ids(hits: pd.DataFrame) -> pd.DataFrame:
+        # Entries are named after the links, plus _<chain> for multi-chain models.
+        for column in ("query", "target"):
+            hits[column] = hits[column].str.extract(r"^([qt]\d+)", expand=False).map(names)
+        if hits[["query", "target"]].isna().any().any():
+            raise RuntimeFailure("Foldseek returned entries that are not audited models")
+        return hits
+
+    if exhaustive:
+        chunks = (model_ids(chunk) for chunk in _read_hit_chunks(out, columns, HITS_CHUNK_ROWS))
+        return exhaustive_hits(chunks, queries, targets, tm=tm, fold_tm=fold_tm)
+    return structure_hits(model_ids(_read_hits(out, columns)), tm=tm)
 
 
 def resolve_leaks(
@@ -482,13 +567,14 @@ def check_fold_novel(
     models: pd.DataFrame,
     splits: dict[str, str],
     result: dict[str, Any],
-    search: Callable[[pd.DataFrame, pd.DataFrame], pd.DataFrame],
+    search: Callable[[pd.DataFrame, pd.DataFrame, float], dict[str, Any]],
     fold_tm: float,
 ) -> dict[str, Any]:
-    """The fold_novel check: `search` (exhaustive) of the candidates of fold_novel_candidates
-    against every train model; its alignments are added to the hits and pairs of `result`
-    (search exhaustive, never enforced, round after the last one). Returns the summary for the
-    manifest, with the rep_ids searched ("clusters")."""
+    """The fold_novel check: `search` (exhaustive, with fold_tm; returns exhaustive_hits) of the
+    candidates of fold_novel_candidates against every train model; its alignments that reach the
+    outputs are added to the hits and pairs of `result` (search exhaustive, never enforced, round
+    after the last one). Returns the summary for the manifest, with the rep_ids searched
+    ("clusters")."""
     started = time.monotonic()
     candidates = fold_novel_candidates(models, splits, result["hits"], fold_tm)
     targets = models[models.rep_id.map(splits) == "train"]
@@ -500,7 +586,8 @@ def check_fold_novel(
     }
     if candidates.empty or targets.empty:
         return {**summary, "ran": False, "hits": 0, "hits_at_fold_tm": 0, "seconds": 0.0}
-    found = search(candidates, targets)
+    searched = search(candidates, targets, fold_tm)
+    found = searched["hits"]
     if not (found["query"].isin(candidates.model_id).all() and found.target.isin(targets.model_id).all()):
         raise RuntimeFailure("the fold_novel check returned a pair outside its queries or targets")
     rep_of = models.set_index("model_id").rep_id
@@ -517,7 +604,7 @@ def check_fold_novel(
     hits = _concat([result["hits"], found.reindex(columns=HIT_COLUMNS)], HIT_COLUMNS)
     result["hits"] = hits = hits.astype(result["hits"].dtypes)
     result["pairs"] = hits.loc[hits.leak, PAIR_COLUMNS].reset_index(drop=True)
-    reached = found.loc[found.score >= fold_tm, "query_rep_id"]
+    reached = searched["queries_at_fold_tm"].to_series().map(rep_of)
     print(
         f"afdb split: fold_novel check: {len(candidates)} models of {summary['candidate_clusters']} "
         f"candidate clusters against {len(targets)} train models without prefilter, "
@@ -528,8 +615,8 @@ def check_fold_novel(
         **summary,
         "ran": True,
         "clusters": set(candidates.rep_id),
-        "hits": len(found),
-        "hits_at_fold_tm": int((found.score >= fold_tm).sum()),
+        "hits": searched["pairs"],
+        "hits_at_fold_tm": searched["pairs_at_fold_tm"],
         "clusters_with_hit_at_fold_tm": int(reached.nunique()),
         "seconds": round(time.monotonic() - started, 1),
     }
@@ -895,8 +982,13 @@ def run_split(
             result = resolve_leaks(models, splits, searches, max_rounds, enforce=enforce)
             check: dict[str, Any] = {"ran": False, "clusters": set()}
             if structure_audit and fold_novel_search == "exhaustive":
-                exhaustive = partial(structure, work=work / "fold-novel-check", exhaustive=True)
-                check = check_fold_novel(models, splits, result, exhaustive, fold_tm)
+                check = check_fold_novel(
+                    models,
+                    splits,
+                    result,
+                    lambda q, t, f: structure(q, t, work / "fold-novel-check", exhaustive=True, fold_tm=f),
+                    fold_tm,
+                )
     clusters["split"] = clusters.rep_id.map(splits)
     columns = ["rep_id", "split", "initial_split", "size_bin", "rep_length_bin", "is_dark"]
     columns += ["cluster_size", "rep_length", "n_models"]

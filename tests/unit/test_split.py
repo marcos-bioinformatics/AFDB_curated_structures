@@ -139,9 +139,10 @@ def _fake_search(
     calls: list | None = None,
 ):
     """A fake sequence_search / structure_search: the raw tool rows of the (query, target) pairs
-    among its queries and targets, through the real rules (sequence_hits, structure_hits). An
-    exhaustive structure search (the fold_novel check) also finds the exhaustive_only pairs, which
-    the prefilter of the rounds misses; calls records (exhaustive, queries, targets)."""
+    among its queries and targets, through the real rules (sequence_hits, structure_hits, and
+    exhaustive_hits for the exhaustive structure search of the fold_novel check, which also finds
+    the exhaustive_only pairs the prefilter of the rounds misses); calls records (exhaustive,
+    queries, targets)."""
 
     def search(tool, queries, targets, work, *, threads, exhaustive=False, **thresholds):
         if calls is not None:
@@ -155,6 +156,8 @@ def _fake_search(
             ],
             columns=["query", "target", *RAW[kind]],
         ).astype(dict.fromkeys(RAW[kind], float))
+        if exhaustive:
+            return split.exhaustive_hits([raw], queries, targets, **thresholds)
         return (split.sequence_hits if kind == "sequence" else split.structure_hits)(raw, **thresholds)
 
     return search
@@ -344,7 +347,7 @@ def test_leak_resolution_enforces_sequence_and_optionally_structure() -> None:
         models,
         splits,
         result,
-        lambda q, t: exhaustive(None, q, t, None, threads=1, tm=0.5, exhaustive=True),
+        lambda q, t, f: exhaustive(None, q, t, None, threads=1, tm=0.5, exhaustive=True, fold_tm=f),
         fold_tm=0.5,
     )
     assert calls == [(True, ["w1", "x1"], ["t1", "t2", "v1"])]
@@ -370,6 +373,184 @@ def test_leak_resolution_enforces_sequence_and_optionally_structure() -> None:
     assert table.loc["x1"].tolist() == [0.28, 0.9, 0.8, "t1", 0.55, 0.55, 0.52, "t2", "exhaustive", True]
     # w1-t1 again: on an equal score the round's alignment is kept.
     assert table.loc["w1"].tolist()[4:] == [0.45, 0.31, 0.45, "t1", "prefilter", False]
+
+
+def _whole_file(found: pd.DataFrame, fold_tm: float) -> dict:
+    """What the fold_novel check took from its search before exhaustive_hits: structure_hits of
+    the whole hits file, and the counts over all of its pairs."""
+    reached = found.score >= fold_tm
+    return {
+        "hits": found,
+        "pairs": len(found),
+        "pairs_at_fold_tm": int(reached.sum()),
+        "queries_at_fold_tm": pd.Index(found["query"][reached].unique()),
+    }
+
+
+def _fold_novel_audit() -> tuple[pd.DataFrame, dict[str, str], dict]:
+    """Six val/test clusters of two models (h00-h11) and three train clusters (t0-t7) after the
+    rounds, which found h00-t0 (0.45) and h10-t1 (0.80)."""
+    held, train = [f"h{i:02d}" for i in range(12)], [f"t{i}" for i in range(8)]
+    models = pd.DataFrame(
+        {
+            "model_id": held + train,
+            "rep_id": [f"H{i // 2}" for i in range(12)] + [f"T{i // 3}" for i in range(8)],
+        }
+    )
+    splits = {f"H{i}": ("val", "test")[i % 2] for i in range(6)} | {f"T{i}": "train" for i in range(3)}
+    searches = _searches({}, {("h00", "t0"): (0.45, 0.40), ("h10", "t1"): (0.80, 0.20)})
+    return models, splits, split.resolve_leaks(models, splits, searches, max_rounds=10, enforce=("sequence",))
+
+
+def _exhaustive_raw(seed: int) -> pd.DataFrame:
+    """Raw Foldseek rows of the val/test models of _fold_novel_audit against its train models, in
+    a random order: 0 to 3 rows per pair (the chains of multi-chain models), scores from a few
+    values (ties, scores at the thresholds) or null; h03 has no row and h05 only null scores."""
+    rng = np.random.default_rng(seed)
+    values, weights = [0.3, 0.45, 0.5, 0.55, 0.6, 0.7, np.nan], [4, 3, 3, 3, 3, 3, 1]
+    rows = [
+        (query, target, *rng.choice(values, 2, p=np.divide(weights, sum(weights))))
+        for query in [f"h{i:02d}" for i in range(12) if i != 3]
+        for target in [f"t{i}" for i in range(8)]
+        for _ in range(rng.integers(0, 4))
+    ]
+    raw = pd.DataFrame(rows, columns=["query", "target", "qtmscore", "ttmscore"])
+    raw.loc[raw["query"] == "h05", ["qtmscore", "ttmscore"]] = np.nan
+    return raw.iloc[rng.permutation(len(raw))].reset_index(drop=True)
+
+
+def test_exhaustive_hits_in_chunks_give_the_outputs_of_the_whole_file() -> None:
+    """exhaustive_hits keeps, chunk by chunk, only the rows of the fold_novel check that reach
+    the outputs; the check, its leakage pairs and the similarity to train are those of the whole
+    file, for any chunk size and with tm below, at or above fold_tm."""
+    for seed in range(12):
+        raw = _exhaustive_raw(seed)
+        for tm, fold_tm in [(0.5, 0.5), (0.55, 0.5), (0.45, 0.6), (0.7, 0.45)]:
+            outcomes = []
+            for rows in (None, 1, 7, len(raw)):
+
+                def search(q, t, f, rows=rows, raw=raw, tm=tm):
+                    found = raw[raw["query"].isin(q.model_id) & raw.target.isin(t.model_id)]
+                    if rows is None:
+                        return _whole_file(split.structure_hits(found, tm=tm), f)
+                    chunks = (found[i : i + rows] for i in range(0, len(found), rows))
+                    return split.exhaustive_hits(chunks, q, t, tm=tm, fold_tm=f)
+
+                models, splits, result = _fold_novel_audit()
+                check = split.check_fold_novel(models, splits, result, search, fold_tm)
+                assert check["ran"]
+                similarity = split.similarity_to_train(models, splits, result["hits"], tm=tm, structure=True)
+                outcomes.append(({**check, "seconds": 0}, result["pairs"], similarity))
+            for check, pairs, similarity in outcomes[1:]:
+                assert check == outcomes[0][0]
+                pd.testing.assert_frame_equal(pairs, outcomes[0][1])
+                pd.testing.assert_frame_equal(similarity, outcomes[0][2])
+            # The rows kept are those structure_hits keeps of the whole file for the same pairs.
+            queries = pd.DataFrame({"model_id": [f"h{i:02d}" for i in range(12)]})
+            targets = pd.DataFrame({"model_id": [f"t{i}" for i in range(8)]})
+            kept = split.exhaustive_hits(
+                (raw[i : i + 5] for i in range(0, len(raw), 5)), queries, targets, tm=tm, fold_tm=fold_tm
+            )
+            whole = split.structure_hits(raw, tm=tm)
+            pd.testing.assert_frame_equal(
+                kept["hits"], kept["hits"][["query", "target"]].merge(whole, how="left")
+            )
+            pd.testing.assert_frame_equal(
+                kept["hits"][kept["hits"].leak].reset_index(drop=True),
+                whole[whole.leak].reset_index(drop=True),
+            )
+            assert (kept["pairs"], kept["pairs_at_fold_tm"]) == (
+                len(whole),
+                int((whole.score >= fold_tm).sum()),
+            )
+            assert set(kept["queries_at_fold_tm"]) == set(whole["query"][whole.score >= fold_tm])
+    # h05 (null scores only) keeps a row, as in the whole file; h03 (no row) has none.
+    assert "h05" in set(kept["hits"]["query"]) and "h03" not in set(kept["hits"]["query"])
+
+    # A pair outside the queries or targets fails the check, whole or in chunks.
+    raw = pd.concat([_exhaustive_raw(0), pd.DataFrame([("t0", "t1", 0.9, 0.9)], columns=raw.columns)])
+    for rows in (None, 3):
+
+        def search(q, t, f, rows=rows):
+            found = raw[raw["query"].isin([*q.model_id, "t0"]) & raw.target.isin(t.model_id)]
+            if rows is None:
+                return _whole_file(split.structure_hits(found, tm=0.5), f)
+            return split.exhaustive_hits(
+                (found[i : i + rows] for i in range(0, len(found), rows)), q, t, tm=0.5, fold_tm=f
+            )
+
+        models, splits, result = _fold_novel_audit()
+        with pytest.raises(split.RuntimeFailure, match="outside its queries or targets"):
+            split.check_fold_novel(models, splits, result, search, 0.5)
+
+
+def test_structure_search_reads_the_exhaustive_hits_in_chunks(tmp_path: Path, monkeypatch) -> None:
+    """The fold_novel check reads the hits file of Foldseek in chunks (HITS_CHUNK_ROWS): the
+    entries mapped to the models as in the rounds, the same rows kept and the same errors."""
+    queries = pd.DataFrame({"model_id": ["A", "B", "C"], "cif_path": ["/a.cif", "/b.cif.gz", "/c.cif"]})
+    targets = pd.DataFrame({"model_id": ["D", "E"], "cif_path": ["/d.cif", "/e.cif"]})
+    hits = tmp_path / "hits.tsv"
+    foldseek = _executable(tmp_path / "foldseek", f'cp "{hits}" "$4"')
+    monkeypatch.setattr(split, "HITS_CHUNK_ROWS", 2)
+    runs = iter(range(100))
+
+    def search(exhaustive: bool):
+        return split.structure_search(
+            str(foldseek),
+            queries,
+            targets,
+            tmp_path / f"run{next(runs)}",
+            threads=1,
+            tm=0.55,
+            exhaustive=exhaustive,
+            fold_tm=0.5 if exhaustive else None,
+        )
+
+    # q0 = A, q1 = B (two chains), q2 = C (no row); t0 = D, t1 = E (two chains). A-E and B-D
+    # have two rows of equal score: the first one is kept. A-D is exactly at fold_tm.
+    hits.write_text(
+        "q1_A\tt0\t5.000E-01\t4.000E-01\n"
+        "q0\tt1_B\t4.000E-01\t6.000E-01\n"
+        "q1_B\tt0\t4.000E-01\t5.000E-01\n"
+        "q0\tt1_A\t6.000E-01\t3.000E-01\n"
+        "q1_A\tt1_A\t3.000E-01\t2.000E-01\n"
+        "q0\tt0\t5.000E-01\t5.000E-01\n"
+    )
+    whole, chunked = _whole_file(search(False), 0.5), search(True)
+    assert (
+        (chunked["pairs"], chunked["pairs_at_fold_tm"])
+        == (whole["pairs"], whole["pairs_at_fold_tm"])
+        == (4, 3)
+    )
+    assert sorted(chunked["queries_at_fold_tm"]) == sorted(whole["queries_at_fold_tm"]) == ["A", "B"]
+    # A-E, a leak (>= tm 0.55), and the best pair of B, below tm.
+    assert chunked["hits"].values.tolist() == [
+        ["A", "E", 0.4, 0.6, 0.6, True],
+        ["B", "D", 0.5, 0.4, 0.5, False],
+    ]
+    pd.testing.assert_frame_equal(
+        chunked["hits"], chunked["hits"][["query", "target"]].merge(whole["hits"], how="left")
+    )
+    with pytest.raises(ValueError, match="fold_tm"):
+        split.structure_search(
+            str(foldseek), queries, targets, tmp_path / "x", threads=1, tm=0.5, exhaustive=True
+        )
+
+    # An entry that is not an audited model comes first, even after a pair outside the targets.
+    hits.write_text("q0\tt0\t0.5\t0.5\nq1\tq2\t0.5\t0.5\nx9\tt0\t0.5\t0.5\n")
+    for exhaustive in (False, True):
+        with pytest.raises(split.RuntimeFailure, match="not audited models"):
+            search(exhaustive)
+    hits.write_text("q0\tt0\t0.5\t0.5\nq1\tt1\t0.5\t0.5\nq2\tq1\t0.5\t0.5\n")
+    assert not search(False).target.isin(targets.model_id).all()
+    with pytest.raises(split.RuntimeFailure, match="outside its queries or targets"):
+        search(True)
+
+    # No row at all.
+    hits.write_text("")
+    chunked = search(True)
+    assert (chunked["pairs"], chunked["pairs_at_fold_tm"], len(chunked["queries_at_fold_tm"])) == (0, 0, 0)
+    assert chunked["hits"].empty and chunked["hits"].columns.tolist() == search(False).columns.tolist()
 
 
 def test_tiers_follow_the_structural_hits_of_the_audited_models() -> None:
