@@ -48,6 +48,9 @@ From the AFDB clusters v6 files and the AlphaFold DB accession list:
 7. optionally downloads the predicted aligned error (PAE) of a batch and
    summarises it (`afdb batch pae`).
 
+> **The split is a starting point.** `afdb split` gives you tools to build
+> your own train / validation / test split, not a leak-free one: see
+> [Known limitations](#the-split-is-not-a-leak-free-training-split).
 
 The thresholds should be selected by the user. A
 representative pLDDT above 90 and a member mean
@@ -66,18 +69,27 @@ residues (10,925, 0.15 %). All of them are options or configuration values.
 | Universe (`afdb universe`) | **7,361,656 models** in 203,138 clusters |
 | Split assignment (`afdb split`) | 182,827 / 10,154 / 10,157 clusters (train / validation / test) |
 | Demonstration batch ([examples/](examples/)) | 200 models requested, 200 active, 0 excluded; 3.3 min of download and about 1.5 min for the rest |
-| Tests | 349, offline, about 2 min |
+| Demonstration dataset (2 batches of 50,000, universe with `--max-members-per-cluster 1`) | 100,000 models requested, 99,994 active, 6 excluded, 0 download failures; about 16 h of download per batch from the EBI file server at two connections (about 1,450 HTTP 429 each), about 7 min for the rest of each batch, 32 min for the split audit |
+| Tests | 351, offline, about 2 min |
 
-> **Downloading structures.** AlphaFold DB's EBI file server throttles
-> file-by-file downloads (HTTP 429 even at two connections), so the pipeline
-> does not rely on it for large selections. Instead, it writes the selected
-> entries as a list of paths in the AlphaFold Google Cloud Public Dataset
-> (`gs://public-datasets-deepmind-alphafold-v4`) and downloads them in
-> parallel with `gcloud storage cp --read-paths-from-stdin`, the bulk route
-> recommended by AlphaFold DB. Entries that are not in the v4 bucket fall
-> back to the EBI server with conservative concurrency and retries. A
-> demonstration batch is included so the pipeline can be tested without a
-> Google Cloud account.
+> **Downloading structures.** The pipeline uses its own downloader against
+> AlphaFold DB's EBI file server: one version-pinned v6 CIF per model, with
+> the prediction API as a fallback for that exact model and version. The
+> server throttles file-by-file downloads (HTTP 429 even at the default two
+> connections), so the downloader paces its requests, pauses every connection
+> after a 429 and resumes from its SQLite state when it is run again. It is
+> slow, but it is the route the pipeline has been tested on: about 16 h per
+> batch of 50,000, more than half of it waiting out 429s, with all 100,000
+> models fetched directly and no API fallback (see the table above).
+> AlphaFold DB also offers bulk downloads from its Google Cloud Public Dataset,
+> `gs://public-datasets-deepmind-alphafold-v4` (for example,
+> `gcloud storage cp` with a list of paths through `--read-paths-from-stdin`),
+> but that bucket holds v4 models, while the universe and the parse use v6
+> ones. AlphaFold DB's v4-to-v6 diff file lists about 72 % of the universe
+> (5,325,604 models) as unchanged, which has not been checked as identical
+> coordinates. The pipeline cannot ingest files downloaded outside it yet:
+> `afdb batch run` keeps only the CIF files its own state records as
+> downloaded (same size and SHA-256) and downloads any other file again.
 
 ## Pipeline
 
@@ -197,8 +209,56 @@ Two runs of the same batch write byte-identical files in `final/`, except
 
 ## Known limitations
 
+### The split is not a leak-free training split
+
+`afdb split` is not meant to give you a definitive training split free of
+leakage: building that split is your responsibility. The purpose of the
+pipeline is to work with an affordable number of high-quality structures,
+building on the sequence and structural clustering that the AFDB Foldseek
+clusters already provide. For the split, it offers tools to build your own:
+sequence leaks enforced with MMseqs2, structural similarity to train reported
+or enforced with Foldseek (`--structure-action report` or `enforce`), and the
+`fold_novel` and `seq_novel` tiers of the validation and test clusters.
+
+A split with no structural leakage is practically impossible. Structurally
+novel proteins are very hard to find, and how many you find depends strongly
+on the TM-score threshold and on the size of the dataset: the larger train
+is, the more likely each validation or test model has a structural neighbour
+in it. That is why the default, `--structure-action report`, measures
+structural similarity without enforcing it.
+
+The table shows this on a dataset of 100,000 models: the first 100,000 ranks
+of the universe capped at one model per cluster
+(`--max-members-per-cluster 1`), 99,994 of them active. Whole clusters were
+assigned 90 / 5 / 5, sequence leaks (30 % identity, 50 % coverage) were always
+enforced, and the TM-score of a pair is `max(qtmscore, ttmscore)`. All counts
+are models, one per cluster.
+
+| `--structure-action` | `--tm` and `--fold-tm` | Train | Validation | Test | `fold_novel` (validation / test) |
+|---|---|---|---|---|---|
+| `report` | 0.5 | 94,726 | 2,600 | 2,668 | 0 / 0 |
+| `enforce` | 0.5 | 99,916 | 45 | 33 | 0 / 0 |
+| `enforce` | 0.6 | 99,677 | 164 | 153 | 22 / 26 |
+
+In the first row only sequence leaks move clusters: they take 4,694 of the
+9,962 initial validation and test models (about 47 %) to train, and every
+model left still has a structural neighbour in train at TM-score 0.5 or more.
+Enforcing that threshold moves almost all of them to train as well. Higher
+thresholds were not measured here. As train grows, the share of novel
+validation and test models is expected to fall, not grow.
+
+The `enforce` rounds search with Foldseek's prefilter, so a converged audit
+only means that the prefilter finds no more hits. The exhaustive `fold_novel`
+check that follows still finds train neighbours for most survivors (269 of the
+317 at 0.6), and they stay in validation and test as `seq_novel`.
+[docs/OPERATIONS.md](docs/OPERATIONS.md#split-tiers-and-their-sensitivity)
+explains the audit and the tiers.
+
+### Other limitations
+
 - **Scale.** The whole universe has not been downloaded (see *Where it
-  stands*), so the split audit has only run on small batches. The tiers of a
+  stands*), so the split audit has only run on a dataset of up to 100,000
+  models (the one in the table above). The tiers of a
   partial audit are marked provisional: `fold_novel` only means that no audited
   train model is structurally similar.
 - **Cluster pLDDT.** The gate uses the pLDDT values published with the AFDB
