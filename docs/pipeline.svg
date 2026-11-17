@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 389" width="1040" height="389" role="img" aria-labelledby="t d" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
-  <title id="t">The afdb-curated-structures pipeline</title>
-  <desc id="d">Three parts. Universe: afdb select, afdb members and afdb universe turn the AFDB clusters files into a ranked list of models, without downloading structures. Batches: afdb batch prepare and run download and parse a slice of the universe, and afdb batch finalize selects the models by their mean pLDDT. Optional: afdb batch pae.</desc>
+  <title id="t">The six steps of afdb-curated-structures</title>
+  <desc id="d">Steps 1 and 2: afdb select keeps the Foldseek clusters of high pLDDT. Step 3: afdb universe takes up to K members per cluster, ranked in a fixed order, without downloading structures. Step 4: afdb batch prepare cuts a slice of the universe and afdb batch run downloads (or imports) and parses it. Step 5: afdb finalize applies your filter and writes the dataset. Step 6, optional: afdb pae adds the predicted aligned error of the dataset's models.</desc>
   <defs>
     <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0 0L10 5L0 10z" fill="#57606a"/>
@@ -8,72 +8,80 @@
   </defs>
   <rect width="1040" height="389" fill="#ffffff"/>
 
-  <!-- 1 · Universe -->
+  <!-- Steps 1-3: the universe -->
   <rect x="10" y="20" width="1020" height="105" rx="10" fill="#eaf2fb"/>
-  <text x="26" y="52" font-size="15" font-weight="700" fill="#0b4a8f">1 · Universe</text>
+  <text x="26" y="52" font-size="15" font-weight="700" fill="#0b4a8f">Universe</text>
   <text x="26" y="72" font-size="12" fill="#57606a">tables only: no</text>
   <text x="26" y="88" font-size="12" fill="#57606a">structure is downloaded</text>
   <g font-size="12" fill="#1f2328">
-    <rect x="175" y="38" width="165" height="70" rx="8" fill="#f6f8fa" stroke="#8c959f" stroke-dasharray="4 3"/>
-    <text x="257.500" y="60" text-anchor="middle" font-weight="700">AFDB clusters v6</text>
-    <text x="257.500" y="78" text-anchor="middle">files 1 and 2, and</text>
-    <text x="257.500" y="94" text-anchor="middle">accession_ids.csv</text>
-    <rect x="370" y="38" width="190" height="70" rx="8" fill="#ffffff" stroke="#1f6feb" stroke-width="1.5"/>
-    <text x="465" y="60" text-anchor="middle" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">afdb select</text>
-    <text x="465" y="78" text-anchor="middle">cluster gate: representative</text>
-    <text x="465" y="94" text-anchor="middle">pLDDT &gt; 90 and mean &gt; 85</text>
-    <rect x="590" y="38" width="180" height="70" rx="8" fill="#ffffff" stroke="#1f6feb" stroke-width="1.5"/>
-    <text x="680" y="60" text-anchor="middle" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">afdb members</text>
-    <text x="680" y="78" text-anchor="middle">every cluFlag 1 member</text>
-    <text x="680" y="94" text-anchor="middle">of the selected clusters</text>
-    <rect x="800" y="38" width="215" height="70" rx="8" fill="#ffffff" stroke="#1f6feb" stroke-width="1.5"/>
-    <text x="907.500" y="60" text-anchor="middle" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">afdb universe</text>
-    <text x="907.500" y="78" text-anchor="middle">up to K models per cluster,</text>
-    <text x="907.500" y="94" text-anchor="middle">40–1,200 residues, fixed order</text>
+    <rect x="175" y="38" width="190" height="70" rx="8" fill="#f6f8fa" stroke="#8c959f" stroke-dasharray="4 3"/>
+    <text x="270" y="60" text-anchor="middle" font-weight="700">AFDB clusters v6</text>
+    <text x="270" y="78" text-anchor="middle">files 1 and 2, and</text>
+    <text x="270" y="94" text-anchor="middle">accession_ids.csv</text>
+    <rect x="395" y="38" width="250" height="70" rx="8" fill="#ffffff" stroke="#1f6feb" stroke-width="1.5"/>
+    <rect x="403" y="46" width="30" height="17" rx="8.5" fill="#1f6feb"/>
+    <text x="418" y="58.500" text-anchor="middle" font-size="11" font-weight="700" fill="#ffffff">1–2</text>
+    <text x="520" y="59" text-anchor="middle" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">afdb select</text>
+    <text x="520" y="78" text-anchor="middle">the Foldseek clusters with a representative</text>
+    <text x="520" y="94" text-anchor="middle">pLDDT &gt; R and a mean pLDDT &gt; A</text>
+    <rect x="675" y="38" width="340" height="70" rx="8" fill="#ffffff" stroke="#1f6feb" stroke-width="1.5"/>
+    <rect x="683" y="46" width="22" height="17" rx="8.5" fill="#1f6feb"/>
+    <text x="694" y="58.500" text-anchor="middle" font-size="11" font-weight="700" fill="#ffffff">3</text>
+    <text x="845" y="59" text-anchor="middle" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">afdb universe</text>
+    <text x="845" y="78" text-anchor="middle">up to K Foldseek members per cluster, 40–1,200</text>
+    <text x="845" y="94" text-anchor="middle">residues, ranked in a fixed order (global_rank)</text>
   </g>
   <g stroke="#57606a" stroke-width="1.5" fill="none" marker-end="url(#a)">
-    <path d="M340 73H368"/>
-    <path d="M560 73H588"/>
-    <path d="M770 73H798"/>
-    <path d="M907.500 108V131H257.500V163"/>
+    <path d="M365 73H393"/>
+    <path d="M645 73H673"/>
+    <path d="M845 108V131H262.500V163"/>
   </g>
 
-  <!-- 2 · Batches -->
+  <!-- Steps 4-5: the batches and the dataset -->
   <rect x="10" y="147" width="1020" height="105" rx="10" fill="#eaf6ee"/>
-  <text x="26" y="179" font-size="15" font-weight="700" fill="#1a6b35">2 · Batches</text>
+  <text x="26" y="179" font-size="15" font-weight="700" fill="#1a6b35">Batches</text>
   <text x="26" y="199" font-size="12" fill="#57606a">one slice of the</text>
   <text x="26" y="215" font-size="12" fill="#57606a">universe at a time</text>
   <g font-size="12" fill="#1f2328">
-    <rect x="175" y="165" width="165" height="70" rx="8" fill="#ffffff" stroke="#1a7f37" stroke-width="1.5"/>
-    <text x="257.500" y="187" text-anchor="middle" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">afdb batch prepare</text>
-    <text x="257.500" y="205" text-anchor="middle">a slice of the universe</text>
-    <text x="257.500" y="221" text-anchor="middle">by rank</text>
+    <rect x="175" y="165" width="175" height="70" rx="8" fill="#ffffff" stroke="#1a7f37" stroke-width="1.5"/>
+    <rect x="183" y="173" width="22" height="17" rx="8.5" fill="#1a7f37"/>
+    <text x="194" y="185.500" text-anchor="middle" font-size="11" font-weight="700" fill="#ffffff">4</text>
+    <text x="278" y="186" text-anchor="middle" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">afdb batch prepare</text>
+    <text x="262.500" y="205" text-anchor="middle">a slice of the universe</text>
+    <text x="262.500" y="221" text-anchor="middle">by rank</text>
     <rect x="370" y="165" width="400" height="70" rx="8" fill="#ffffff" stroke="#1a7f37" stroke-width="1.5"/>
-    <text x="570" y="187" text-anchor="middle" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">afdb batch run</text>
-    <text x="570" y="205" text-anchor="middle">download mmCIF → parse (pLDDT, DSSP, geometry, contacts)</text>
-    <text x="570" y="221" text-anchor="middle">→ export (every cleanly parsed model) → compact → complete</text>
+    <rect x="378" y="173" width="22" height="17" rx="8.5" fill="#1a7f37"/>
+    <text x="389" y="185.500" text-anchor="middle" font-size="11" font-weight="700" fill="#ffffff">4</text>
+    <text x="570" y="186" text-anchor="middle" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">afdb batch run</text>
+    <text x="570" y="205" text-anchor="middle">download the mmCIF files (or batch files and import)</text>
+    <text x="570" y="221" text-anchor="middle">→ parse: pLDDT, integrity, geometry, contacts, DSSP</text>
     <rect x="800" y="165" width="215" height="70" rx="8" fill="#ffffff" stroke="#1a7f37" stroke-width="1.5"/>
-    <text x="907.500" y="187" text-anchor="middle" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">afdb batch finalize</text>
+    <rect x="808" y="173" width="22" height="17" rx="8.5" fill="#1a7f37"/>
+    <text x="819" y="185.500" text-anchor="middle" font-size="11" font-weight="700" fill="#ffffff">5</text>
+    <text x="917.500" y="186" text-anchor="middle" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">afdb finalize</text>
     <text x="907.500" y="205" text-anchor="middle">your filter: mean pLDDT ≥ X;</text>
-    <text x="907.500" y="221" text-anchor="middle">the selected models</text>
+    <text x="907.500" y="221" text-anchor="middle">the dataset and its backbones</text>
   </g>
   <g stroke="#57606a" stroke-width="1.5" fill="none" marker-end="url(#a)">
-    <path d="M340 200H368"/>
+    <path d="M350 200H368"/>
     <path d="M770 200H798"/>
+    <path d="M907.500 235V258H472.500V287"/>
   </g>
 
-  <!-- Optional · PAE -->
+  <!-- Step 6: PAE, optional -->
   <rect x="10" y="274" width="1020" height="95" rx="10" fill="#f3effa" stroke="#8250df" stroke-dasharray="6 4"/>
   <text x="26" y="306" font-size="15" font-weight="700" fill="#5a32a3">Optional</text>
-  <text x="26" y="326" font-size="12" fill="#57606a">PAE, outside the</text>
-  <text x="26" y="342" font-size="12" fill="#57606a">main flow</text>
+  <text x="26" y="326" font-size="12" fill="#57606a">PAE of the</text>
+  <text x="26" y="342" font-size="12" fill="#57606a">dataset's models</text>
   <g font-size="12" fill="#1f2328">
     <rect x="175" y="289" width="595" height="64" rx="8" fill="#ffffff" stroke="#8250df" stroke-width="1.5"/>
-    <text x="472.500" y="315" text-anchor="middle" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">afdb batch pae</text>
-    <text x="472.500" y="335" text-anchor="middle">downloads the predicted aligned error of a COMPLETE batch and summarises it</text>
+    <rect x="183" y="297" width="22" height="17" rx="8.5" fill="#8250df"/>
+    <text x="194" y="309.500" text-anchor="middle" font-size="11" font-weight="700" fill="#ffffff">6</text>
+    <text x="472.500" y="315" text-anchor="middle" font-weight="700" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">afdb pae</text>
+    <text x="472.500" y="335" text-anchor="middle">the predicted aligned error of the version of each model's coordinates (import or download)</text>
     <rect x="800" y="289" width="215" height="64" rx="32" fill="#f6f8fa" stroke="#8c959f"/>
-    <text x="907.500" y="315" text-anchor="middle" font-weight="700">PAE metrics</text>
-    <text x="907.500" y="335" text-anchor="middle">per model and per residue</text>
+    <text x="907.500" y="315" text-anchor="middle" font-weight="700">pae.parquet</text>
+    <text x="907.500" y="335" text-anchor="middle">ten PAE metrics per model</text>
   </g>
   <g stroke="#57606a" stroke-width="1.5" fill="none" marker-end="url(#a)">
     <path d="M770 321H798"/>

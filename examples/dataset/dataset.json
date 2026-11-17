@@ -1,0 +1,63 @@
+{
+  "batches": [
+    {
+      "batch_id": "b000",
+      "global_rank_end": 100200,
+      "global_rank_start": 100001
+    }
+  ],
+  "counts": {
+    "excluded_by_filter": {
+      "download_failed_definitive": 0,
+      "download_failed_transient_accepted": 0,
+      "length_out_of_bounds": 0,
+      "parse_failed": 0,
+      "parse_warnings": 0,
+      "plddt_below_threshold": 0
+    },
+    "models": 200,
+    "parse_warning_codes": {},
+    "selected": 200,
+    "selected_by_coordinates_version": {
+      "6": 200
+    }
+  },
+  "created_at": "2026-11-17T19:45:59+00:00",
+  "files": {
+    "backbones": [
+      {
+        "models": 200,
+        "path": "backbones/part-00000.parquet",
+        "sha256": "c1fc177beab9515751200c77cefed4271746cd7c0464e1dcbf9a520499ac48f7"
+      }
+    ],
+    "models.parquet": "ddb223835aad41ab240010b369771e0d8e885aac1c5b5a0ec927639eb5b19f1e"
+  },
+  "parameters": {
+    "batches": [
+      "../b000"
+    ],
+    "max_length": null,
+    "min_length": null,
+    "min_model_plddt": 70.0,
+    "universe": "../../../universo/universe_k1.parquet"
+  },
+  "provenance": {
+    "afdb_version": "1.0.0",
+    "source_commit": "a860cd6"
+  },
+  "schema_version": "afdb.dataset.v1",
+  "selected": {
+    "model_count": 200,
+    "schema_version": "afdb.universe.v1",
+    "sha256": "a93b51769416f9f6a150ab75e36d3e81afa2a4789ee3f729b8c143ef6be7c1f1"
+  },
+  "universe": {
+    "fingerprint": {
+      "model_count": 203138,
+      "schema_version": "afdb.universe.v1",
+      "sha256": "190a9c15ee549343678bd7c0f27d47281de77c33af76835b37bc8c173b335024"
+    },
+    "parquet_sha256": "da01a8452432e1ce824595ae9d2e20dfa336d6cf25054cdaa86b03fa3acd1887"
+  }
+}

@@ -1,6 +1,6 @@
 # Lint and tests on pushes to main and on pull requests (a branch with a pull request runs once,
-# for the pull request), in the conda environment of environment.yml (Python 3.11, mkdssp,
-# MMseqs2 and Foldseek, so the split integration test runs too). The tests use no network.
+# for the pull request), in the conda environment of environment.yml (Python 3.11 and mkdssp).
+# The tests use no network.
 name: CI
 
 on:

@@ -22,17 +22,17 @@ theoretical modelling only, provided as is, without any warranty.
 - tests/data/*.cif.gz: three AlphaFold DB v6 model files (AF-A0A6S6UDU5-F1,
   AF-A0A955ITB9-F1, AF-K5DDD0-F1), unmodified apart from gzip compression; they are test
   fixtures.
-- examples/pae/AF-A0A401H930-F1-predicted_aligned_error_v6.json.gz: the AlphaFold DB v6 PAE
-  file of AF-A0A401H930-F1, gzip-compressed, otherwise unmodified.
-- every other data file under examples/ (Parquet, CSV, TSV and JSON): outputs of this
-  pipeline on 200 AlphaFold DB v6 models (and the PAE files of 10 other models). Changes:
-  the mmCIF and PAE files were parsed into per-model and per-residue metadata (identifiers,
-  pLDDT, backbone coordinates, torsion angles, DSSP secondary structure, geometry and PAE
-  summaries) and filtered, and the samples are subsets (200 models; the first 20 rows of a
-  training shard). The cluster fields (rep_id, n_members,
-  rep_plddt, avg_plddt) come from the AlphaFold DB Foldseek clusters (Barrio-Hernandez et
-  al., Nature 622, 637-645, 2023).
+- examples/dataset/pae/files/: one AlphaFold DB v6 PAE file, gzip-compressed, otherwise
+  unmodified.
+- every other data file under examples/ (Parquet and JSON): outputs of this pipeline on 200
+  AlphaFold DB v6 models. Changes: the mmCIF and PAE files were parsed into per-model and
+  per-residue metadata (identifiers, pLDDT, backbone coordinates, torsion angles, DSSP secondary
+  structure, geometry and PAE summaries) and filtered, and the backbone sample is a subset (the
+  first 20 rows of a backbone file). The cluster fields (rep_id, n_members, rep_plddt,
+  avg_plddt) come from the AlphaFold DB clusters (Barrio-Hernandez et al., Nature 622, 637-645,
+  2023), computed with Foldseek (van Kempen et al., Nature Biotechnology 42, 243-246, 2024).
 
-If you use these data, please cite AlphaFold (Jumper et al., Nature 596, 583-589, 2021) and
-AlphaFold DB (Varadi et al., Nucleic Acids Research 52, D368-D375, 2024); CITATION.cff lists
-them with the other references of this software.
+If you use these data, please cite AlphaFold (Jumper et al., Nature 596, 583-589, 2021),
+AlphaFold DB (Varadi et al., Nucleic Acids Research 52, D368-D375, 2024), the AlphaFold DB
+clusters (Barrio-Hernandez et al., 2023) and Foldseek (van Kempen et al., 2024); CITATION.cff
+lists them with the other references of this software.

@@ -13,7 +13,7 @@ license-files = ["LICENSE", "NOTICE"]
 authors = [
   { name = "marcos-bioinformatics", email = "66175463+marcos-bioinformatics@users.noreply.github.com" },
 ]
-# The test suite passes on Python 3.11 (environment.yml) and 3.12.
+# Tested with Python 3.11 (environment.yml, the CI).
 requires-python = ">=3.11,<3.13"
 keywords = ["AlphaFold DB", "protein structure", "dataset", "Foldseek", "deep learning"]
 classifiers = [
@@ -24,13 +24,12 @@ classifiers = [
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3 :: Only",
   "Programming Language :: Python :: 3.11",
-  "Programming Language :: Python :: 3.12",
   "Topic :: Scientific/Engineering :: Bio-Informatics",
 ]
 # External requirement, not a Python package: DSSP >= 4 (the mkdssp executable), run by the
-# parse stage of afdb batch run for the secondary structure metadata. Install it with
-# environment.yml (conda-forge dssp) or the system package (apt install dssp); dssp.enabled: false
-# in the parse config parses without it.
+# parse of afdb batch run for the secondary structure. Install it with environment.yml
+# (conda-forge dssp) or the system package (apt install dssp); afdb batch prepare --no-dssp
+# parses without it.
 # Compatible ranges: each lower bound is the version the test suite was validated with (the exact
 # versions are pinned in environment.yml); an upper bound only where the next major version has
 # documented breaking changes (numpy 2, pandas 3).
@@ -40,10 +39,7 @@ dependencies = [
   "httpx>=0.28.1",
   "numpy>=1.26.4,<2",
   "pandas>=2.2.2,<3",
-  "psutil>=7.2.2",
   "pyarrow>=24.0.0",
-  "PyYAML>=6.0.1",
-  "tqdm>=4.67.3",
 ]
 
 [project.optional-dependencies]
@@ -63,19 +59,15 @@ Issues = "https://github.com/marcos-bioinformatics/afdb-curated-structures/issue
 afdb = "afdb.cli:main"
 
 [tool.pytest.ini_options]
-markers = [
-  "integration: integration tests across multiple AFDB components",
-  "offline_smoke: offline smoke test of afdb batch run with a synthetic local transport",
-]
+testpaths = ["tests"]
 
 [tool.ruff]
 # 110 rather than 100: the strings, comments and help texts were written to about 110 columns;
 # at 100, ruff format wraps some 1,200 more lines and leaves about 110 long strings to split by hand.
 line-length = 110
 target-version = "py311"
-# First-party for isort: the package (src) and the test modules that other tests import
-# (test_pae, test_production_universe...).
-src = ["src", "tests/unit"]
+# First-party for isort: the package (src) and the test modules that other tests import.
+src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = [

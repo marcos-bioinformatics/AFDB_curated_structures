@@ -1,3 +1,6 @@
+"""The quality metrics of a parsed model: ModelCIF metadata, pLDDT statistics, backbone geometry
+and torsions, shape and contacts."""
+
 from __future__ import annotations
 
 import contextlib
@@ -7,30 +10,9 @@ from typing import Any
 
 import numpy as np
 
-AA = {
-    "ALA": "A",
-    "ARG": "R",
-    "ASN": "N",
-    "ASP": "D",
-    "CYS": "C",
-    "GLN": "Q",
-    "GLU": "E",
-    "GLY": "G",
-    "HIS": "H",
-    "ILE": "I",
-    "LEU": "L",
-    "LYS": "K",
-    "MET": "M",
-    "PHE": "F",
-    "PRO": "P",
-    "SER": "S",
-    "THR": "T",
-    "TRP": "W",
-    "TYR": "Y",
-    "VAL": "V",
-    "SEC": "U",
-    "PYL": "O",
-}
+# Three-letter residue names -> one-letter codes (X for any other).
+_NAMES = "ALA ARG ASN ASP CYS GLN GLU GLY HIS ILE LEU LYS MET PHE PRO SER THR TRP TYR VAL SEC PYL"
+AA = dict(zip(_NAMES.split(), "ARNDCQEGHILKMFPSTWYVUO", strict=True))
 
 
 # ModelCIF metadata.
@@ -76,11 +58,8 @@ def normalize_sequence(text):
 
 
 def canonical_sequence(entity_poly, entity_poly_seq) -> str | None:
-    """The sequence of the only polymer entity, None when there are several or none.
-
-    Per entity: _entity_poly.pdbx_seq_one_letter_code_can, else pdbx_seq_one_letter_code, else
-    the residues of _entity_poly_seq (X for a non-standard one).
-    """
+    """The sequence of the only polymer entity (None with several or none): its canonical one-letter
+    code, else its one-letter code, else its _entity_poly_seq residues (X for a non-standard one)."""
     by_entity = {}
     for row in entity_poly:
         eid = row.get("entity_id") or row.get("id")
@@ -186,12 +165,9 @@ def longest_true(mask: np.ndarray) -> int:
 
 
 def low_confidence_tails(low) -> tuple[int, int, list[int]]:
-    """N-terminal tail, C-terminal tail and internal runs of one chain's low-confidence mask.
-
-    The N- (C-) terminal tail is the contiguous run of low residues starting at the first
-    (last) residue, 0 if that residue is not low. Internal runs are the maximal low runs
-    touching neither end. If the whole chain is low, both tails span it and no run is internal.
-    """
+    """The N- and C-terminal tails (the runs of low residues at each end, 0 if the end is not low)
+    and the internal runs (touching neither end) of one chain's low-confidence mask; a chain low
+    from end to end has both tails over it and no internal run."""
     low = np.asarray(low, dtype=bool)
     n = len(low)
     if n == 0:
@@ -213,12 +189,8 @@ def low_confidence_tails(low) -> tuple[int, int, list[int]]:
 
 
 def plddt_summary(values, chains=None) -> dict:
-    """Per-model pLDDT statistics.
-
-    Low-confidence tails and internal spans are computed per chain for pLDDT < 50 and < 70
-    (non-finite values count as not low); for a multi-chain model the tail lengths and span
-    counts are summed over chains and the longest internal span is the maximum over chains.
-    """
+    """Per-model pLDDT statistics. Tails and internal spans below 50 and 70 are measured per chain
+    (a non-finite value is not low) and summed over chains (the longest span: the maximum)."""
     x = np.asarray(values, dtype=float)
     valid = x[np.isfinite(x)]
     if valid.size == 0:
@@ -288,8 +260,7 @@ def torsion(p0, p1, p2, p3) -> float:
     return dihedral(p0, p1, p2, p3) if all(x is not None for x in (p0, p1, p2, p3)) else np.nan
 
 
-# Consecutive-residue distance ranges (Angstrom) outside which a pair is an intrachain break;
-# the qc block of the parse config overrides them (ca_ca_min_warning..., afdb.parse.qc_settings).
+# Consecutive-residue distance ranges (Angstrom) outside which a pair is an intrachain break.
 CA_CA_RANGE = (2.5, 4.5)
 C_N_RANGE = (1.0, 1.8)
 
@@ -299,18 +270,11 @@ def backbone_metrics(
     ca_ca_range: tuple[float, float] = CA_CA_RANGE,
     c_n_range: tuple[float, float] = C_N_RANGE,
 ) -> tuple[dict, list[float], list[float], list[float], list[int]]:
-    """Intrachain breaks, cis and non-canonical peptide bonds, per-residue torsions and contiguous
-    segment ids.
-
-    Torsions are in degrees, one value per residue i:
-      phi_i   = dihedral(C_{i-1}, N_i, CA_i, C_i)
-      psi_i   = dihedral(N_i, CA_i, C_i, N_{i+1})
-      omega_i = dihedral(CA_{i-1}, C_{i-1}, N_i, CA_i), the peptide bond i-1 -> i
-    A torsion is NaN when one of its four atoms is missing or when it spans two residues
-    that are not linked: another chain or model (chain start for phi and omega, chain end
-    for psi) or an intrachain break (sequence-index gap, CA-CA distance outside ca_ca_range
-    or C-N distance outside c_n_range).
-    """
+    """Intrachain breaks, cis and non-canonical peptide bonds, per-residue torsions (degrees:
+    phi_i = C_{i-1} N_i CA_i C_i, psi_i = N_i CA_i C_i N_{i+1}, omega_i = CA_{i-1} C_{i-1} N_i CA_i)
+    and contiguous segment ids. A torsion is NaN when an atom is missing or it spans two residues
+    that are not linked: another chain or model, or an intrachain break (a sequence-index gap, a
+    CA-CA distance outside ca_ca_range or a C-N distance outside c_n_range)."""
     ca_low, ca_high = ca_ca_range
     cn_low, cn_high = c_n_range
     # linked[i]: residue i is bonded to residue i-1 (same chain and model, no break).
@@ -389,20 +353,16 @@ def backbone_metrics(
 # CA compactness and contacts.
 # Contact classes by sequence separation s=|i-j| of label_seq ids: (name, s_min, s_max exclusive).
 # The ranges are those of CASP: short 6 <= s <= 11, medium 12 <= s <= 23, long s >= 24 (the
-# long range of the PAE metrics too, afdb.pae.metrics.LONG_RANGE). Unlike CASP, which uses CB
-# atoms (CA for glycine), a contact here is two CA atoms within the cutoff (8 A).
-# "total" takes its s_min from the ca_contact_min_sequence_separation setting (3): it also counts
-# the local contacts 3 <= s <= 5 (helical turns), so total = local + short + medium + long.
+# long range of the PAE metrics too, afdb.pae.LONG_RANGE). Unlike CASP, which uses CB atoms (CA for
+# glycine), a contact here is two CA atoms within the cutoff (8 A). "total" counts from the
+# minimum separation (3): it also counts the local contacts 3 <= s <= 5 (helical turns), so
+# total = local + short + medium + long.
 CONTACT_CLASSES = (("short_range", 6, 12), ("medium_range", 12, 24), ("long_range", 24, None))
 
 
 def ca_pair_summary(x, chain_ids, seq_ids, cutoff=8.0, min_sep=3, block=256) -> tuple[dict[str, int], float]:
-    """CA-CA contact counts (distance <= cutoff) by class and the maximum CA-CA distance.
-
-    Classes as CONTACT_CLASSES (CASP ranges, CA atoms). Pairs from different chains have no
-    sequence separation and count as s=infinity: they enter total and long_range, never
-    short_range or medium_range.
-    """
+    """CA-CA contact counts (distance <= cutoff) by class (CONTACT_CLASSES) and the maximum CA-CA
+    distance. Pairs of different chains count as s = infinity: total and long_range."""
     x = np.asarray(x, dtype=float)
     chains = np.asarray(chain_ids)
     seq = np.asarray(seq_ids, dtype=np.int64)

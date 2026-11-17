@@ -1,76 +1,57 @@
 #!/usr/bin/env bash
-# Reproduce the run of examples/README.md: one batch of the first 200 models of a universe
-# (examples/ used the one capped at one model per cluster, _k1), finalized into a dataset manifest
-# and its selected models.
+# Steps 4-6 of the README on a slice of a universe: one batch of AFDB_DEMO_COUNT models, its
+# dataset and, with AFDB_PAE=1, the PAE of the dataset's models.
 #
-#   AFDB_UNIVERSE=OUT/afdb_production_model_universe_avgplddt_gt85_k1.parquet \
-#   AFDB_UNIVERSE_MANIFEST=OUT/production_universe_manifest_k1.json \
-#       bash examples/run_demo.sh [WORK]
+#   AFDB_UNIVERSE=OUT/universe_k1.parquet bash examples/run_demo.sh [WORK]
 #
-# WORK is the workspace root (default ./afdb_demo). Environment, defaults in brackets:
-#   AFDB_UNIVERSE           universe Parquet written by `afdb universe` (required)
-#   AFDB_UNIVERSE_MANIFEST  its production_universe_manifest.json [next to AFDB_UNIVERSE]
-#   AFDB_DEMO_COUNT         models in the batch [200]
-#   AFDB_BATCH_ID           batch id [b000]
-#   AFDB_SOURCE_COMMIT      commit recorded by finalize [git rev-parse --short HEAD]
-#   AFDB_ACCEPT_TRANSIENT   1: accept the transient download failures left after the retry [0]
+# WORK is the workspace (default ./afdb_demo). Environment, defaults in brackets:
+#   AFDB_UNIVERSE      universe Parquet written by afdb universe (required)
+#   AFDB_RANK_START    first global_rank of the batch [auto: after the batches of WORK]
+#   AFDB_DEMO_COUNT    models in the batch [200]
+#   AFDB_CIF_DIR       CIF files you already have, imported before the download [none]
+#   AFDB_PAE           1: run step 6 too [0]
+#   AFDB_PAE_DIR       PAE files you already have, imported before the download [none]
 #
-# Needs network access to AlphaFold DB (CIF files of the first 200 models: 26 MB in the _k1
-# universe, 49 MB in the uncapped one), `afdb` and `mkdssp` on PATH. Every command writes WORK/logs/<step>.out and .err; WORK/logs/timings.tsv
-# holds the wall time and exit code of each step.
+# Needs afdb and mkdssp on PATH and, for the files not imported, network access to AlphaFold DB
+# (about 26 MB of CIF files for 200 models). Each step writes WORK/logs/<step>.out and .err;
+# WORK/logs/timings.tsv holds the wall time and exit code of each step.
 set -uo pipefail
 
-: "${AFDB_UNIVERSE:?set AFDB_UNIVERSE to the production universe Parquet}"
-UNIVERSE_MANIFEST=${AFDB_UNIVERSE_MANIFEST:-$(dirname "$AFDB_UNIVERSE")/production_universe_manifest.json}
-COUNT=${AFDB_DEMO_COUNT:-200}
-BATCH_ID=${AFDB_BATCH_ID:-b000}
-SOURCE_COMMIT=${AFDB_SOURCE_COMMIT:-$(git -C "$(dirname "$0")" rev-parse --short HEAD 2>/dev/null || echo unknown)}
+: "${AFDB_UNIVERSE:?set AFDB_UNIVERSE to the universe Parquet of afdb universe}"
 WORK=${1:-./afdb_demo}
-BATCH=$WORK/$BATCH_ID
+BATCH=$WORK/b000
 LOGS=$WORK/logs
-
 mkdir -p "$LOGS"
 printf 'step\texit_code\tseconds\n' >"$LOGS/timings.tsv"
 
 # run_step NAME COMMAND...: run with its output in WORK/logs, record wall time and exit code.
 run_step() {
-    local name=$1 start end code seconds
+    local name=$1 start code seconds
     shift
     start=$(date +%s.%N)
     "$@" >"$LOGS/$name.out" 2>"$LOGS/$name.err"
     code=$?
-    end=$(date +%s.%N)
-    seconds=$(awk -v a="$start" -v b="$end" 'BEGIN { printf "%.1f", b - a }')
+    seconds=$(awk -v a="$start" -v b="$(date +%s.%N)" 'BEGIN { printf "%.1f", b - a }')
     printf '%s\t%s\t%s\n' "$name" "$code" "$seconds" >>"$LOGS/timings.tsv"
     printf '%-10s exit %s  %8ss\n' "$name" "$code" "$seconds"
     return "$code"
 }
 
-# Permanent download and parse failures recorded in batch_manifest.json (0 when none). Parse
-# failures and definitive download failures (model absent from AlphaFold DB) become exclusions
-# and the batch completes; transient download failures (HTTP 429, 5xx, timeouts...) keep it from
-# completing: `afdb batch run` exits 3. Either way the failures are retried once.
-permanent_failures() {
-    python -c 'import json, sys
-print((json.load(open(sys.argv[1])).get("permanent_failures") or {}).get("total", 0))' \
-        "$BATCH/batch_manifest.json"
-}
-
-run_step prepare afdb batch prepare --universe "$AFDB_UNIVERSE" --batch-id "$BATCH_ID" \
-    --rank-start auto --count "$COUNT" --workspace-root "$WORK" || exit
-run_step batch_run afdb batch run --batch-root "$BATCH"
+run_step prepare afdb batch prepare --universe "$AFDB_UNIVERSE" --batch-id b000 \
+    --rank-start "${AFDB_RANK_START:-auto}" --count "${AFDB_DEMO_COUNT:-200}" --workspace-root "$WORK" || exit
+if [ -n "${AFDB_CIF_DIR:-}" ]; then
+    run_step import afdb batch import --batch-root "$BATCH" --from "$AFDB_CIF_DIR" || exit
+fi
+# Exit 3: transient download failures (HTTP 429 budget, 5xx...). One retry, later.
+run_step run afdb batch run --batch-root "$BATCH"
 code=$?
-failures=$(permanent_failures) || exit
-if [ "$failures" -gt 0 ]; then
-    accept=()
-    [ "${AFDB_ACCEPT_TRANSIENT:-0}" = 1 ] && accept=(--accept-transient-failures)
-    echo "$failures permanent failures: one retry ${accept[*]}"
-    run_step batch_retry afdb batch run --batch-root "$BATCH" --retry-failed "${accept[@]}" || exit
+if [ "$code" -eq 3 ]; then
+    sleep 600
+    run_step retry afdb batch run --batch-root "$BATCH" --retry-failed || exit
 elif [ "$code" -ne 0 ]; then
     exit "$code"
 fi
-run_step finalize afdb batch finalize --batch-manifest "$BATCH/batch_manifest.json" \
-    --production-universe-manifest "$UNIVERSE_MANIFEST" --output "$WORK/dataset_manifest.json" \
-    --source-commit "$SOURCE_COMMIT" || exit
-cat "$LOGS/batch_run.out"
-[ ! -f "$LOGS/batch_retry.out" ] || cat "$LOGS/batch_retry.out"
+run_step finalize afdb finalize --batch-root "$BATCH" --universe "$AFDB_UNIVERSE" --out "$WORK/dataset" || exit
+if [ "${AFDB_PAE:-0}" = 1 ]; then
+    run_step pae afdb pae --dataset "$WORK/dataset" ${AFDB_PAE_DIR:+--from "$AFDB_PAE_DIR"} || exit
+fi

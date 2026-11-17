@@ -1,527 +1,364 @@
+"""Steps 1-3, tables only (no structure is downloaded).
+
+afdb select (steps 1-2) keeps the Foldseek clusters of file 2 of the AFDB clusters v6 files
+(Barrio-Hernandez et al. 2023) whose representative pLDDT is above R and whose mean pLDDT is above
+A. afdb universe (step 3) takes their Foldseek members (cluFlag 1 rows of file 1), joins them to
+their AlphaFold DB models in accession_ids.csv and keeps up to K models per cluster, ranked in a
+fixed pseudo-random order (global_rank). docs/OPERATIONS.md states the rules.
+"""
+
 from __future__ import annotations
 
-import hashlib
-import json
-import os
-from collections.abc import Iterable, Mapping
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import date
 from pathlib import Path
 from typing import Any
 
-import pandas as pd
-import pyarrow as pa
-import pyarrow.parquet as pq
+import duckdb
 
-# One universe fingerprint: sha256 of a schema version and the sorted model_id list.
-# The production universe and its manifest carry it, so do the batch manifests and the
-# schema metadata of every Step 3 Parquet.
-UNIVERSE_SCHEMA_VERSION = "afdb.universe.v1"
-UNIVERSE_KEY = b"afdb.universe"
-PARENT_UNIVERSE_KEY = b"afdb.parent_universe"
-# The cap order of a capped universe (CAP_DEFINITION), in its Parquet and its manifest; a universe
-# that left models out by the cap without it was capped by global rank, a biased sample.
-CAP_KEY = b"afdb.cap_order"
-MODEL_RECORD_FIELDS = (
-    "model_id",
-    "accession",
-    "model_version",
-    "model_start",
-    "model_end",
-    "model_length",
+from .common import (
+    SCHEMAS,
+    Blocked,
+    IntegrityError,
+    UsageError,
+    done_before,
+    fingerprint,
+    provenance,
+    read_json,
+    replacing,
+    sha256_file,
+    utc_now,
+    write_json,
 )
 
-
-def _model_id(value: object) -> str:
-    if not isinstance(value, str) or not value or any(character.isspace() for character in value):
-        raise RuntimeError(f"invalid model_id: {value!r}")
-    return value
-
-
-def universe_fingerprint(model_ids: Iterable[object], *, presorted: bool = False) -> dict[str, Any]:
-    """Fingerprint a model set; an empty set, a duplicate or a non-string model_id fails hard.
-
-    With ``presorted`` the IDs are streamed (a heap merge of sorted files, say) and
-    must already be strictly increasing in code-point order.
-    """
-    ids = map(_model_id, model_ids) if presorted else sorted(map(_model_id, model_ids))
-    digest = hashlib.sha256(UNIVERSE_SCHEMA_VERSION.encode() + b"\n")
-    previous, count = None, 0
-    for model_id in ids:
-        if previous is not None and model_id <= previous:
-            raise RuntimeError(
-                f"duplicate model_id: {model_id}"
-                if model_id == previous
-                else f"model_id not sorted: {previous} > {model_id}"
-            )
-        digest.update(model_id.encode("utf-8") + b"\n")
-        previous, count = model_id, count + 1
-    if not count:
-        raise RuntimeError("model universe must be non-empty")
-    return {"schema_version": UNIVERSE_SCHEMA_VERSION, "model_count": count, "sha256": digest.hexdigest()}
-
-
-def assert_same_universe(expected: Mapping[str, Any], observed: Mapping[str, Any], context: str) -> None:
-    if dict(expected) != dict(observed):
-        raise RuntimeError(
-            f"{context}: model universe mismatch: expected {expected.get('model_count')} models "
-            f"sha256={expected.get('sha256')}, observed {observed.get('model_count')} models "
-            f"sha256={observed.get('sha256')}"
-        )
-
-
-def assert_same_records(left: pd.DataFrame, right: pd.DataFrame, context: str) -> None:
-    """Both frames hold the same canonical model records, whatever their row order."""
-    left, right = (
-        frame.loc[:, list(MODEL_RECORD_FIELDS)].sort_values("model_id").reset_index(drop=True)
-        for frame in (left, right)
-    )
-    if len(left) != len(right):
-        raise RuntimeError(f"{context}: row count mismatch: {len(left)} != {len(right)}")
-    for field in MODEL_RECORD_FIELDS:
-        if field in {"model_start", "model_end", "model_length"}:
-            equal = (
-                pd.to_numeric(left[field], errors="raise")
-                .astype("int64")
-                .equals(pd.to_numeric(right[field], errors="raise").astype("int64"))
-            )
-        else:
-            equal = left[field].astype(str).equals(right[field].astype(str))
-        if not equal:
-            raise RuntimeError(f"{context}: canonical record mismatch for {field}")
-
-
-def write_parquet_with_universe(
-    frame: pd.DataFrame,
-    path: Path,
-    universe: Mapping[str, Any],
-    *,
-    parent: Mapping[str, Any] | None = None,
-    compression: str = "zstd",
-) -> None:
-    """Atomically write ``frame`` with its fingerprint (and its parent's) in the schema metadata."""
-    assert_same_universe(universe, universe_fingerprint(frame.model_id), f"write {path}")
-    table = pa.Table.from_pandas(frame, preserve_index=False)
-    metadata = dict(table.schema.metadata or {})
-    metadata[UNIVERSE_KEY] = json.dumps(dict(universe), sort_keys=True).encode()
-    if parent is not None:
-        metadata[PARENT_UNIVERSE_KEY] = json.dumps(dict(parent), sort_keys=True).encode()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    try:
-        pq.write_table(table.replace_schema_metadata(metadata), temporary, compression=compression)
-        os.replace(temporary, path)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
-def read_universe(path: Path, *, parent: bool = False) -> dict[str, Any]:
-    """The fingerprint stored in a Parquet file; a file's own one must match its model_id column."""
-    key = PARENT_UNIVERSE_KEY if parent else UNIVERSE_KEY
-    raw = (pq.read_schema(path).metadata or {}).get(key)
-    if raw is None:
-        raise RuntimeError(f"{key.decode()} metadata missing: {path}")
-    universe = json.loads(raw)
-    if not parent:
-        ids = pq.read_table(path, columns=["model_id"]).column(0).to_pylist()
-        assert_same_universe(universe, universe_fingerprint(ids), f"Parquet {path}")
-    return universe
-
-
-def stored_universe(path: Path) -> dict[str, Any] | None:
-    """The verified fingerprint of a Parquet file, or None when it carries none (legacy files)."""
-    if UNIVERSE_KEY not in (pq.read_schema(path).metadata or {}):
-        return None
-    return read_universe(path)
-
-
-# The production universe: the members of `afdb members` joined to their AFDB models in
-# accession_ids.csv (accession, model_start, model_end, model_id, model_version), of 40-1200
-# residues by default, one row per model_id, only AF-<accession>-F<n> model IDs and one model per
-# accession and residue range (the highest model_version), ranked by
-# SHA256(RANKING_SEED + "\t" + model_id); optionally at most K models per cluster.
-MODEL_LENGTH_MIN, MODEL_LENGTH_MAX = 40, 1_200
-
-
-def universe_suffix(
-    max_members_per_cluster: int | None = None,
-    min_length: int = MODEL_LENGTH_MIN,
-    max_length: int = MODEL_LENGTH_MAX,
-) -> str:
-    """'' for the full universe of the default lengths; other lengths add '_len<min>-<max>', a cap
-    of K models per cluster '_k<K>'."""
-    cap = max_members_per_cluster
-    if cap is not None and (type(cap) is not int or cap < 1):
-        raise ValueError(f"max_members_per_cluster must be a positive integer: {cap!r}")
-    if not (type(min_length) is int and type(max_length) is int and 1 <= min_length <= max_length):
-        raise ValueError(f"lengths must be integers with 1 <= min <= max: {min_length!r}, {max_length!r}")
-    lengths = (min_length, max_length) != (MODEL_LENGTH_MIN, MODEL_LENGTH_MAX)
-    return (f"_len{min_length}-{max_length}" if lengths else "") + (f"_k{cap}" if cap else "")
-
-
-def universe_files(
-    tag: str, max_members_per_cluster: int | None = None, **lengths: int
-) -> tuple[str, str, str, str]:
-    """The universe Parquet of the cluster gate `tag` (see afdb.clusters), its manifest, its
-    same-range duplicates TSV and its model ID class exclusions TSV, with the suffix of the cap K
-    and the lengths (min_length, max_length), universe_suffix."""
-    suffix = universe_suffix(max_members_per_cluster, **lengths)
-    return (
-        f"afdb_production_model_universe_{tag}{suffix}.parquet",
-        f"production_universe_manifest{suffix}.json",
-        f"same_range_duplicates_{tag}{suffix}.tsv.gz",
-        f"model_id_class_exclusions_{tag}{suffix}.tsv.gz",
-    )
-
-
-# The default gate, afdb.clusters.DEFAULT_GATE_TAG.
-UNIVERSE, UNIVERSE_MANIFEST, SAME_RANGE_DUPLICATES, MODEL_ID_CLASS_EXCLUSIONS = universe_files(
-    "avgplddt_gt85"
-)
-RANKING_SEED = "20260809"
-# length_bin of every model: its own length, model_end - model_start + 1, in bins that start at
-# these lengths, the first at the minimum length and the last up to the maximum.
+# The AFDB clusters v6 files: headerless TSVs, plain or gzip.
+SUMMARY_FILE = "2-repId_isDark_nMem_repLen_avgLen_repPlddt_avgPlddt_LCAtaxId.tsv"
+MEMBERSHIP_FILE = "1-AFDBClusters-repId_entryId_cluFlag_taxId.tsv"
+# Upstream rewrote the cluFlag column of file 1 on this date.
+CLUFLAG_CORRECTION = "2026-08-10"
+# cluFlag 1: clustered by Foldseek (AFDB clusters); 2: clustered by MMseqs2 only (AFDB50).
+MEMBER_FLAG, KNOWN_FLAGS = 1, (1, 2)
+CLUSTERS, CLUSTERS_MANIFEST = "clusters.parquet", "clusters.json"
+MODEL_LENGTH_MIN, MODEL_LENGTH_MAX = 40, 1200
+# length_bin: bins that start at these lengths, the first at the minimum length.
 LENGTH_BIN_STARTS = (50, 100, 200, 400, 800)
-
-
-def length_bins(low: int, high: int) -> list[tuple[int, int]]:
-    """The (first, last) lengths of each length_bin: with 40 and 1,200, 40-49, 50-99 ... 800-1200."""
-    starts = [low, *(start for start in LENGTH_BIN_STARTS if low < start <= high)]
-    return list(zip(starts, [start - 1 for start in starts[1:]] + [high], strict=True))
-
-
+RANKING_SEED = "20260809"
+RANK_ORDER = f"sha256('{RANKING_SEED}' || chr(9) || model_id), model_id"
+RANKING_DEFINITION = f"SHA256('{RANKING_SEED}\\t' + model_id) ASC, model_id ASC"
+# The cap keeps the representative's model first, then the others in an order of their own,
+# independent of the rank, so that the models kept are not those of the first ranks.
+CAP_ORDER = f"sha256('{RANKING_SEED}' || chr(9) || 'cap' || chr(9) || model_id), model_id"
+CAP_DEFINITION = f"is_representative DESC, SHA256('{RANKING_SEED}\\tcap\\t' + model_id) ASC, model_id ASC"
 VALID_MODEL = (
     "coalesce(model_id <> '' AND try_cast(model_version AS BIGINT) > 0 "
     "AND model_start >= 1 AND model_end >= model_start, false)"
 )
-RANK_ORDER = f"sha256('{RANKING_SEED}' || chr(9) || model_id), model_id"
-# The cap keeps the representative's models first, then the others in an order of their own,
-# independent of the rank (another hash), so that the models kept are not those of the first ranks.
-CAP_ORDER = f"sha256('{RANKING_SEED}' || chr(9) || 'cap' || chr(9) || model_id), model_id"
-CAP_DEFINITION = f"is_representative DESC, SHA256('{RANKING_SEED}\\tcap\\t' + model_id) ASC, model_id ASC"
-# The AFDB UniProt model ID class, AF-<accession>-F<n> with the model's own accession: the models
-# the AFDB Foldseek clusters were computed on. accession_ids.csv also lists models of other ID
-# schemes (in AFDB v6, AF-<number> models of ColabFold, often homodimers); the universe leaves them out.
+# The AFDB UniProt model class, AF-<accession>-F<n> with the model's own accession: the models the
+# Foldseek clusters were computed on (accession_ids.csv also lists AF-<number> models).
 UNIPROT_MODEL_ID = (
     "(starts_with(model_id, 'AF-' || accession || '-F') AND "
     "regexp_full_match(substr(model_id, length(accession) + 6), '[1-9][0-9]*'))"
 )
-UNIPROT_LIKE_MODEL_ID = "regexp_full_match(model_id, 'AF-[A-Z0-9]+-F[1-9][0-9]*')"
-# One accession and residue range can carry several model_ids (in AFDB v6, an AF-<accession>-F1
-# model and AF-<number> ones of other model versions); the universe keeps one AF-<accession>-F<n>.
 RANGE_ORDER = "uniprot_model_id DESC, CAST(model_version AS BIGINT) DESC, model_id"
 
 
-def accession_scan(path: Path) -> str:
-    # The parallel CSV reader of DuckDB 1.5.2 fails on this file; strict_mode=false likewise.
-    from .clusters import sql_path
+def _sql(path: Path | str) -> str:
+    return str(path).replace("'", "''")
 
-    return (
-        f"read_csv('{sql_path(path)}', header=false, delim=',', parallel=false, "
-        "auto_detect=false, quote='', escape='', strict_mode=false, columns={"
-        "'accession':'VARCHAR','model_start':'BIGINT','model_end':'BIGINT',"
-        "'model_id':'VARCHAR','model_version':'VARCHAR'})"
+
+@contextmanager
+def connect(temp_dir: Path, memory_limit: str, threads: int) -> Iterator[duckdb.DuckDBPyConnection]:
+    """A disk-backed DuckDB session in a private directory under temp_dir, removed afterwards."""
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="afdb-duckdb-", dir=temp_dir) as work:
+        con = duckdb.connect(str(Path(work) / "work.duckdb"))
+        try:
+            con.execute(
+                f"SET threads={int(threads)}; SET memory_limit='{_sql(memory_limit)}'; "
+                f"SET preserve_insertion_order=false; SET temp_directory='{_sql(Path(work) / 'spill')}'; "
+                "SET enable_progress_bar=false"
+            )
+            yield con
+        finally:
+            con.close()
+
+
+def _copy_parquet(con: duckdb.DuckDBPyConnection, query: str, path: Path) -> None:
+    with replacing(path) as temporary:
+        con.execute(
+            f"COPY ({query}) TO '{_sql(temporary)}' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 100000)"
+        )
+
+
+def source_file(source_dir: Path, name: str) -> Path:
+    """An AFDB clusters file, plain or gzip (the plain one first)."""
+    for candidate in (source_dir / name, source_dir / f"{name}.gz"):
+        if candidate.is_file():
+            return candidate
+    raise FileNotFoundError(source_dir / name)
+
+
+def source_record(path: Path) -> dict[str, Any]:
+    """Provenance of a source file; a SHA256SUMS.txt next to it that lists it must agree."""
+    digest, listed = sha256_file(path), None
+    sums = path.parent / "SHA256SUMS.txt"
+    if sums.is_file():
+        for line in sums.read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[1].lstrip("*") == path.name:
+                listed = parts[0]
+    if listed not in (None, digest):
+        raise IntegrityError(f"sha256 of {path} differs from {sums}")
+    return {"path": str(path), "size_bytes": path.stat().st_size, "sha256": digest}
+
+
+def select(
+    source_dir: Path,
+    output_dir: Path,
+    *,
+    downloaded_on: str,
+    rep_plddt_gt: float = 90.0,
+    avg_plddt_gt: float = 85.0,
+    source_commit: str | None = None,
+) -> dict[str, Any]:
+    """Steps 1-2: the clusters of file 2 with rep_plddt > rep_plddt_gt and avg_plddt > avg_plddt_gt."""
+    for value in (rep_plddt_gt, avg_plddt_gt):
+        if not 0.0 <= value < 100.0:
+            raise UsageError(f"pLDDT threshold outside [0, 100): {value}")
+    source_dir, output_dir = source_dir.expanduser().resolve(), output_dir.expanduser().resolve()
+    try:
+        day = date.fromisoformat(downloaded_on).isoformat()
+    except ValueError:
+        raise UsageError(f"--downloaded-on is not a date (YYYY-MM-DD): {downloaded_on}") from None
+    if day < CLUFLAG_CORRECTION:
+        raise Blocked(
+            f"cluster files downloaded on {day}, before the cluFlag correction of {CLUFLAG_CORRECTION}: "
+            "their Foldseek memberships are wrong; download them again"
+        )
+    parameters = {
+        "source_dir": str(source_dir),
+        "downloaded_on": day,
+        "rep_plddt_gt": float(rep_plddt_gt),
+        "avg_plddt_gt": float(avg_plddt_gt),
+    }
+    manifest_path = output_dir / CLUSTERS_MANIFEST
+    if done := done_before(manifest_path, "clusters", parameters):
+        return done
+    summary = source_file(source_dir, SUMMARY_FILE)
+    record = source_record(summary)
+    scan = (
+        f"read_csv('{_sql(summary)}', delim='\\t', header=false, strict_mode=true, quote='', escape='', "
+        "columns={'rep_id':'VARCHAR','is_dark':'TINYINT','n_members':'BIGINT','rep_length':'INTEGER',"
+        "'avg_length':'DOUBLE','rep_plddt':'DOUBLE','avg_plddt':'DOUBLE','lca_tax_id':'BIGINT'})"
     )
+    with connect(output_dir, "2GB", 4) as con:
+        con.execute(f"CREATE TABLE source AS SELECT * FROM {scan}")
+        total, unique = con.execute("SELECT count(*), count(DISTINCT rep_id) FROM source").fetchone()
+        if total != unique:
+            raise IntegrityError(f"file 2 repeats {total - unique} rep_id rows")
+        con.execute(
+            "CREATE TABLE clusters AS SELECT * FROM source WHERE rep_plddt > ? AND avg_plddt > ?",
+            [rep_plddt_gt, avg_plddt_gt],
+        )
+        required = ("rep_id", "is_dark", "n_members", "rep_length", "avg_length", "rep_plddt", "avg_plddt")
+        nulls = " OR ".join(f"{name} IS NULL" for name in required)
+        query = f"SELECT count(*), count(*) FILTER (WHERE is_dark = 1), count(*) FILTER (WHERE {nulls})"
+        count, dark, empty = con.execute(f"{query} FROM clusters").fetchone()
+        if empty:
+            raise IntegrityError(f"{empty} selected clusters with empty fields in file 2")
+        if not count:
+            raise Blocked("the cluster filter kept no cluster")
+        _copy_parquet(con, "SELECT * FROM clusters ORDER BY rep_id", output_dir / CLUSTERS)
+    manifest = {
+        "schema_version": SCHEMAS["clusters"],
+        "created_at": utc_now(),
+        "provenance": provenance(source_commit),
+        "parameters": parameters,
+        "source": {"summary": record},
+        "counts": {"source_clusters": total, "clusters": count, "dark_clusters": dark},
+        "clusters_sha256": sha256_file(output_dir / CLUSTERS),
+    }
+    write_json(manifest_path, manifest)
+    return manifest
 
 
-def _fingerprint(con, table: str) -> dict[str, Any]:
-    reader = con.execute(f"SELECT model_id FROM {table} ORDER BY model_id").to_arrow_reader(
-        batch_size=100_000
-    )
-    return universe_fingerprint(
+def universe_name(cap: int | None, min_length: int, max_length: int) -> str:
+    """universe, with _len<MIN>-<MAX> for other lengths than the defaults and _k<K> for a cap."""
+    lengths = (min_length, max_length) != (MODEL_LENGTH_MIN, MODEL_LENGTH_MAX)
+    return "universe" + (f"_len{min_length}-{max_length}" if lengths else "") + (f"_k{cap}" if cap else "")
+
+
+def universe_manifest(parquet: Path) -> dict[str, Any]:
+    """The manifest next to a universe Parquet; the Parquet must be the one it describes."""
+    document = read_json(parquet.with_suffix(".json"), "universe")
+    if sha256_file(parquet) != document["parquet_sha256"]:
+        raise IntegrityError(f"{parquet} changed since afdb universe wrote it")
+    return document
+
+
+def _fingerprint(con: duckdb.DuckDBPyConnection, table: str) -> dict[str, Any]:
+    reader = con.execute(f"SELECT model_id FROM {table} ORDER BY model_id").to_arrow_reader(100_000)
+    return fingerprint(
         (model_id for batch in reader for model_id in batch.column(0).to_pylist()), presorted=True
     )
 
 
-def materialize(
+def build_universe(
     output_dir: Path,
     accessions: Path,
     *,
-    source_commit: str,
-    temp_dir: Path | None = None,
-    memory_limit: str = "4GB",
-    threads: int = 8,
+    source_dir: Path | None = None,
     max_members_per_cluster: int | None = None,
     min_length: int = MODEL_LENGTH_MIN,
     max_length: int = MODEL_LENGTH_MAX,
+    temp_dir: Path | None = None,
+    memory_limit: str = "4GB",
+    threads: int = 8,
+    source_commit: str | None = None,
 ) -> dict[str, Any]:
-    """Join the members in output_dir to accession_ids.csv and write the ranked universe of the
-    models of min_length to max_length residues.
-
-    With ``max_members_per_cluster`` K, each cluster keeps at most K models, its representative's
-    first, then in CAP_ORDER; by default every member is kept. Other lengths and a cap add their
-    suffix to the outputs (universe_suffix). docs/OPERATIONS.md ("Production universe") states the
-    rules.
-    """
-    from .clusters import (
-        cluster_files,
-        connect,
-        copy_parquet,
-        copy_to,
-        find_gate,
-        publish_json,
-        read_json,
-        refuse_existing,
-        require_sha256,
-        source_record,
-        sql_path,
-        utc_now,
-    )
-    from .config import sha256_file
-    from .members import ambiguous_entries, member_files
-
-    if not source_commit.strip():
-        raise ValueError("source_commit must be non-empty")
+    """Step 3: the ranked universe of the clusters of afdb select in output_dir."""
     cap = max_members_per_cluster
-    lengths = {"min_length": min_length, "max_length": max_length}
-    universe_suffix(cap, **lengths)
-    output_dir = output_dir.expanduser().resolve()
-    accessions = accessions.expanduser().resolve()
-    gate, clusters_doc = find_gate(output_dir)
-    members_name, member_summary_name, ambiguous_name = member_files(gate.tag)
-    members_doc = read_json(output_dir / member_summary_name)
-    universe_path, manifest_path, duplicates_path, id_class_path = (
-        output_dir / name for name in universe_files(gate.tag, cap, **lengths)
-    )
-    refuse_existing(universe_path, manifest_path, duplicates_path, id_class_path)
-    clusters_path, members_path = output_dir / cluster_files(gate.tag)[0], output_dir / members_name
-    require_sha256(clusters_path, clusters_doc["files"]["clusters"]["sha256"], "afdb universe")
-    require_sha256(members_path, members_doc["files"]["members"]["sha256"], "afdb universe")
-    if members_doc["clusters_sha256"] != clusters_doc["files"]["clusters"]["sha256"]:
-        raise RuntimeError("afdb universe: the members were expanded from other clusters")
-    accession_record = source_record(accessions)
-    length_bin = " ".join(
+    if cap is not None and cap < 1 or not 1 <= min_length <= max_length:
+        raise UsageError("K must be positive and the lengths 1 <= min <= max")
+    output_dir, accessions = output_dir.expanduser().resolve(), accessions.expanduser().resolve()
+    clusters_doc = read_json(output_dir / CLUSTERS_MANIFEST, "clusters")
+    clusters_path = output_dir / CLUSTERS
+    if sha256_file(clusters_path) != clusters_doc["clusters_sha256"]:
+        raise IntegrityError(f"{clusters_path} changed since afdb select wrote it")
+    source_dir = (source_dir or Path(clusters_doc["parameters"]["source_dir"])).expanduser().resolve()
+    if sha256_file(source_file(source_dir, SUMMARY_FILE)) != clusters_doc["source"]["summary"]["sha256"]:
+        raise IntegrityError(f"file 2 in {source_dir} is not the one afdb select read")
+    name = universe_name(cap, min_length, max_length)
+    parquet_path, manifest_path = output_dir / f"{name}.parquet", output_dir / f"{name}.json"
+    membership = source_file(source_dir, MEMBERSHIP_FILE)
+    parameters = {
+        "clusters_sha256": clusters_doc["clusters_sha256"],
+        # A changed input (size or modification time) is not taken for the one already read.
+        "inputs": {
+            str(path): [path.stat().st_size, path.stat().st_mtime_ns] for path in (membership, accessions)
+        },
+        "max_members_per_cluster": cap,
+        "min_length": min_length,
+        "max_length": max_length,
+    }
+    if done := done_before(manifest_path, "universe", parameters):
+        return done
+    sources = {"membership": source_record(membership), "accession_ids": source_record(accessions)}
+    starts = [min_length, *(start for start in LENGTH_BIN_STARTS if min_length < start <= max_length)]
+    bins = " ".join(
         f"WHEN model_length BETWEEN {low} AND {high} THEN '{low}-{high}'"
-        for low, high in length_bins(min_length, max_length)
+        for low, high in zip(starts, [start - 1 for start in starts[1:]] + [max_length], strict=True)
     )
     with connect(temp_dir or output_dir, memory_limit, threads) as con:
-        con.execute(f"CREATE TABLE clusters AS SELECT * FROM read_parquet('{sql_path(clusters_path)}')")
-        con.execute(f"CREATE TABLE members AS SELECT * FROM read_parquet('{sql_path(members_path)}')")
-        con.execute(f"CREATE TABLE ambiguous AS {ambiguous_entries('members')}")
-        con.execute(f"""CREATE TABLE joined AS
-            SELECT m.rep_id, m.entry_id, a.model_id, a.accession, a.model_version,
-              a.model_start, a.model_end, m.is_representative, m.is_dark, m.n_members,
-              m.rep_length, m.avg_length, m.rep_plddt, m.avg_plddt, m.member_tax_id,
-              m.cluster_lca_tax_id
+        q = con.execute
+        q(f"CREATE TABLE clusters AS SELECT * FROM read_parquet('{_sql(clusters_path)}')")
+        # One pass over file 1: the rows of the selected clusters, exact duplicates counted.
+        q(f"""CREATE TABLE rows AS
+            SELECT m.rep_id, m.entry_id, m.cluster_flag, m.member_tax_id, count(*) AS multiplicity
+            FROM read_csv('{_sql(membership)}', delim='\\t', header=false, strict_mode=true, quote='',
+                 escape='', columns={{'rep_id':'VARCHAR','entry_id':'VARCHAR','cluster_flag':'SMALLINT',
+                 'member_tax_id':'BIGINT'}}) m
+            SEMI JOIN clusters c ON m.rep_id = c.rep_id GROUP BY 1, 2, 3, 4""")
+        flags = {flag for (flag,) in q("SELECT DISTINCT cluster_flag FROM rows").fetchall()}
+        if flags - set(KNOWN_FLAGS) or q("SELECT count(*) FROM rows WHERE entry_id IS NULL").fetchone()[0]:
+            raise IntegrityError(f"file 1 has empty entryIds or cluFlag values outside {KNOWN_FLAGS}")
+        q(f"""CREATE TABLE members AS
+            SELECT r.rep_id, r.entry_id, r.member_tax_id, (r.rep_id = r.entry_id) AS is_representative,
+              c.is_dark, c.n_members, c.rep_length, c.avg_length, c.rep_plddt, c.avg_plddt,
+              c.lca_tax_id AS cluster_lca_tax_id, r.multiplicity
+            FROM rows r JOIN clusters c ON r.rep_id = c.rep_id WHERE r.cluster_flag = {MEMBER_FLAG}""")
+        member_count, pairs, duplicates = q(
+            "SELECT count(*), count(DISTINCT (rep_id, entry_id)), coalesce(sum(multiplicity - 1), 0) "
+            "FROM members"
+        ).fetchone()
+        if pairs != member_count:
+            raise IntegrityError(f"{member_count - pairs} members of file 1 carry conflicting taxIds")
+        # An entry that is a member of more than one selected cluster has no cluster: left out.
+        q("""CREATE TABLE ambiguous AS SELECT entry_id FROM members GROUP BY entry_id
+             HAVING count(DISTINCT rep_id) > 1""")
+        q(f"""CREATE TABLE joined AS
+            SELECT m.rep_id, m.entry_id, a.model_id, a.accession, a.model_version, a.model_start,
+              a.model_end, m.is_representative, m.is_dark, m.n_members, m.rep_length, m.avg_length,
+              m.rep_plddt, m.avg_plddt, m.member_tax_id, m.cluster_lca_tax_id
             FROM members m ANTI JOIN ambiguous USING (entry_id)
-            JOIN {accession_scan(accessions)} a ON m.entry_id = a.accession""")
-        con.execute(f"""CREATE TABLE models AS
+            JOIN read_csv('{_sql(accessions)}', header=false, delim=',', parallel=false,
+                 auto_detect=false, quote='', escape='', strict_mode=false, columns={{
+                 'accession':'VARCHAR','model_start':'BIGINT','model_end':'BIGINT',
+                 'model_id':'VARCHAR','model_version':'VARCHAR'}}) a ON m.entry_id = a.accession""")
+        q(f"""CREATE TABLE models AS
             SELECT rep_id, entry_id, model_id, accession, model_version, model_start, model_end,
-              model_length, CASE {length_bin} END AS length_bin, is_representative, is_dark,
-              n_members, rep_length, avg_length, rep_plddt, avg_plddt, member_tax_id,
-              cluster_lca_tax_id
+              model_length, CASE {bins} END AS length_bin, is_representative, is_dark, n_members,
+              rep_length, avg_length, rep_plddt, avg_plddt, member_tax_id, cluster_lca_tax_id
             FROM (SELECT *, model_end - model_start + 1 AS model_length FROM joined WHERE {VALID_MODEL})
             WHERE model_length BETWEEN {min_length} AND {max_length}""")
-        entries, joined_entries, joined_rows, invalid_rows, out_of_range = con.execute(
-            f"""SELECT (SELECT count(DISTINCT entry_id) FROM members ANTI JOIN ambiguous USING (entry_id)),
-              count(DISTINCT entry_id), count(*), count(*) FILTER (WHERE NOT {VALID_MODEL}),
-              count(*) FILTER (WHERE {VALID_MODEL} AND model_end - model_start + 1
-                               NOT BETWEEN {min_length} AND {max_length})
-            FROM joined"""
-        ).fetchone()
-        conflicting = con.execute(
+        if q(
             "SELECT count(*) FROM (SELECT model_id FROM models GROUP BY model_id HAVING "
-            "count(DISTINCT (accession, model_version, model_start, model_end, model_length)) > 1)"
-        ).fetchone()[0]
-        if conflicting:
-            raise RuntimeError(f"conflicting canonical records for model_id: {conflicting}")
-        model_rows = con.execute("SELECT count(*) FROM models").fetchone()[0]
-        # Repeated accession_ids.csv rows repeat a model; keep one row per model_id.
-        con.execute("""CREATE TABLE unique_models AS
-            SELECT * EXCLUDE (model_duplicate_rank)
-            FROM (SELECT *, row_number() OVER (PARTITION BY model_id
-                    ORDER BY rep_id, entry_id, member_tax_id ASC NULLS LAST) AS model_duplicate_rank
-                  FROM models)
-            WHERE model_duplicate_rank = 1""")
-        unique_rows = con.execute("SELECT count(*) FROM unique_models").fetchone()[0]
-        # Only AF-<accession>-F<n> models, one per accession and residue range (the highest
-        # model_version, then the smallest model_id). Every other model gets one outcome: a same-range
-        # duplicate of the kept model when that one has an equal or higher model_version, else a model
-        # ID class exclusion.
+            "count(DISTINCT (accession, model_version, model_start, model_end)) > 1)"
+        ).fetchone()[0]:
+            raise IntegrityError("accession_ids.csv gives one model_id conflicting records")
+        # Repeated accession_ids.csv rows repeat a model: one row per model_id.
+        q("""CREATE TABLE unique_models AS SELECT * EXCLUDE (n) FROM (SELECT *, row_number() OVER
+             (PARTITION BY model_id ORDER BY rep_id, entry_id, member_tax_id ASC NULLS LAST) AS n
+             FROM models) WHERE n = 1""")
+        # One AF-<accession>-F<n> model per accession and residue range, the highest model_version.
         window = f"(PARTITION BY accession, model_start, model_end ORDER BY {RANGE_ORDER})"
-        con.execute(f"""CREATE TABLE range_ranked AS
-            SELECT *, CASE WHEN range_rank = 1 AND uniprot_model_id THEN 'universe'
-                WHEN kept_is_uniprot AND CAST(model_version AS BIGINT) <= CAST(kept_model_version AS BIGINT)
-                THEN 'same_range' ELSE 'model_id_class' END AS outcome
-            FROM (SELECT *, row_number() OVER {window} AS range_rank,
-                    first_value(model_id) OVER {window} AS kept_model_id,
-                    first_value(model_version) OVER {window} AS kept_model_version,
-                    first_value(uniprot_model_id) OVER {window} AS kept_is_uniprot
-                  FROM (SELECT *, {UNIPROT_MODEL_ID} AS uniprot_model_id FROM unique_models))""")
-        con.execute("""CREATE TABLE duplicates AS
-            SELECT model_id, accession, model_version, model_start, model_end, rep_id,
-              kept_model_id, kept_model_version,
-              CASE WHEN CAST(model_version AS BIGINT) < CAST(kept_model_version AS BIGINT)
-                THEN 'older_model_version' ELSE 'same_model_version' END AS reason
-            FROM range_ranked WHERE outcome = 'same_range'""")
-        con.execute(f"""CREATE TABLE id_class_exclusions AS
-            SELECT model_id, accession, model_version, model_start, model_end, rep_id,
-              CASE WHEN {UNIPROT_LIKE_MODEL_ID} THEN 'model_id_accession_mismatch'
-                ELSE 'non_uniprot_model_id_class' END AS reason
-            FROM range_ranked WHERE outcome = 'model_id_class'""")
-        con.execute("""CREATE TABLE universe_models AS
-            SELECT * EXCLUDE (uniprot_model_id, range_rank, kept_model_id, kept_model_version,
-                              kept_is_uniprot, outcome),
+        q(f"""CREATE TABLE universe_models AS
+            SELECT * EXCLUDE (uniprot_model_id, range_rank),
               count(*) OVER (PARTITION BY rep_id) AS cluster_universe_size
-            FROM range_ranked WHERE outcome = 'universe'""")
+            FROM (SELECT *, row_number() OVER {window} AS range_rank
+                  FROM (SELECT *, {UNIPROT_MODEL_ID} AS uniprot_model_id FROM unique_models))
+            WHERE range_rank = 1 AND uniprot_model_id""")
         selected = "universe_models"
         if cap is not None:
-            con.execute(f"""CREATE TABLE capped AS
-                SELECT * EXCLUDE (cluster_rank)
+            q(f"""CREATE TABLE capped AS SELECT * EXCLUDE (cluster_rank)
                 FROM (SELECT *, row_number() OVER (PARTITION BY rep_id
-                        ORDER BY is_representative DESC, {CAP_ORDER}) AS cluster_rank
-                      FROM universe_models)
+                        ORDER BY is_representative DESC, {CAP_ORDER}) AS cluster_rank FROM universe_models)
                 WHERE cluster_rank <= {cap}""")
             selected = "capped"
-        con.execute(f"""CREATE TABLE ranked AS
-            SELECT row_number() OVER (ORDER BY {RANK_ORDER}) AS global_rank, * FROM {selected}""")
-        model_count, total_residues = con.execute("SELECT count(*), sum(model_length) FROM ranked").fetchone()
-        uncapped_count, clusters_over_cap = con.execute(
-            "SELECT count(*), "
-            f"count(DISTINCT rep_id) FILTER (WHERE cluster_universe_size > {cap or 'cluster_universe_size'}) "
-            "FROM universe_models"
-        ).fetchone()
-        multi_range_accessions, multi_range_models = con.execute(
-            "SELECT count(*), coalesce(sum(models), 0) FROM (SELECT count(*) AS models FROM universe_models "
-            "GROUP BY accession HAVING count(*) > 1)"
-        ).fetchone()
-        duplicate_count, duplicate_groups = con.execute(
-            "SELECT count(*), count(DISTINCT (accession, model_start, model_end)) FROM duplicates"
-        ).fetchone()
-        reasons = {"older_model_version": 0, "same_model_version": 0}
-        reasons.update(con.execute("SELECT reason, count(*) FROM duplicates GROUP BY 1").fetchall())
-        id_class_count = con.execute("SELECT count(*) FROM id_class_exclusions").fetchone()[0]
-        id_class_reasons = {"non_uniprot_model_id_class": 0, "model_id_accession_mismatch": 0}
-        id_class_reasons.update(
-            con.execute("SELECT reason, count(*) FROM id_class_exclusions GROUP BY 1").fetchall()
-        )
-        other_class_count, other_class_duplicates = con.execute(
-            "SELECT count(*), count(*) FILTER (WHERE outcome = 'same_range') FROM range_ranked "
-            "WHERE NOT uniprot_model_id"
-        ).fetchone()
-        universe = _fingerprint(con, "ranked")
-        uncapped = universe if cap is None else _fingerprint(con, "universe_models")
-        # Every cluster keeps min(K, size) models, its representative's first, and every model
-        # carries the size of its cluster before the cap; no accession repeats a residue range and
-        # every model_id is AF-<accession>-F<n>.
-        bad_clusters = con.execute(f"""
-            WITH u AS (SELECT rep_id, count(*) AS size, bool_or(is_representative) AS has_rep
+        rank = f"row_number() OVER (ORDER BY {RANK_ORDER}) AS global_rank"
+        q(f"CREATE TABLE ranked AS SELECT {rank}, * FROM {selected}")
+        # Every cluster keeps min(K, size) models, its representative's first.
+        (bad,) = q(f"""
+            WITH u AS (SELECT rep_id, count(*) AS size, bool_or(is_representative) AS rep
                        FROM universe_models GROUP BY rep_id),
-                 r AS (SELECT rep_id, count(*) AS n, bool_or(is_representative) AS has_rep,
-                         min(cluster_universe_size) AS low, max(cluster_universe_size) AS high
+                 r AS (SELECT rep_id, count(*) AS n, bool_or(is_representative) AS rep
                        FROM ranked GROUP BY rep_id)
             SELECT count(*) FROM u FULL JOIN r USING (rep_id)
-            WHERE r.n IS DISTINCT FROM least(u.size, {cap or "u.size"}) OR r.low IS DISTINCT FROM u.size
-              OR r.high IS DISTINCT FROM u.size OR (u.has_rep AND NOT r.has_rep)""").fetchone()[0]
-        repeated_ranges = con.execute(
-            "SELECT count(*) FROM (SELECT 1 FROM ranked GROUP BY accession, model_start, model_end "
-            "HAVING count(*) > 1)"
-        ).fetchone()[0]
-        if (
-            universe["model_count"] != model_count
-            or uncapped["model_count"] != uncapped_count
-            or unique_rows != uncapped_count + duplicate_count + id_class_count
-            or bad_clusters
-            or repeated_ranges
-            or con.execute(
-                "SELECT count(*) FROM ranked WHERE global_rank NOT BETWEEN 1 AND ? OR model_length "
-                f"NOT BETWEEN {min_length} AND {max_length} OR NOT {UNIPROT_MODEL_ID}",
-                [model_count],
-            ).fetchone()[0]
-        ):
-            raise RuntimeError(
-                "production model universe rank/length/duplicate/id-class/cap validation failed"
-            )
-        metadata = {UNIVERSE_KEY.decode(): json.dumps(universe, sort_keys=True)}
-        if cap is not None:
-            metadata[CAP_KEY.decode()] = CAP_DEFINITION
-        copy_parquet(con, "SELECT * FROM ranked ORDER BY global_rank", universe_path, metadata)
-        for table, path in (("duplicates", duplicates_path), ("id_class_exclusions", id_class_path)):
-            copy_to(
-                con,
-                f"SELECT * FROM {table} ORDER BY model_id",
-                path,
-                "FORMAT CSV, HEADER true, DELIMITER '\t', COMPRESSION gzip",
-            )
-        entries_with_models = con.execute("SELECT count(DISTINCT entry_id) FROM universe_models").fetchone()[
-            0
-        ]
-        stats = con.execute(
-            """SELECT min(model_length), avg(model_length), median(model_length),
-                 quantile_cont(model_length, 0.90), quantile_cont(model_length, 0.95),
-                 quantile_cont(model_length, 0.99), max(model_length),
-                 count(DISTINCT entry_id), count(DISTINCT rep_id)
-               FROM ranked"""
-        ).fetchone()
-        cluster_count = con.execute("SELECT count(*) FROM clusters").fetchone()[0]
-        member_count = con.execute("SELECT count(*) FROM members").fetchone()[0]
-        ambiguous = con.execute("SELECT count(*) FROM ambiguous").fetchone()[0]
-    files = {
-        "clusters": clusters_path,
-        "members": members_path,
-        "model_universe": universe_path,
-        "ambiguous_entry_ids": output_dir / ambiguous_name,
-        "same_range_duplicates": duplicates_path,
-        "model_id_class_exclusions": id_class_path,
-    }
+            WHERE r.n IS DISTINCT FROM least(u.size, {cap or "u.size"})
+              OR (u.rep AND NOT r.rep)""").fetchone()
+        if bad:
+            raise IntegrityError(f"{bad} clusters do not keep min(K, size) models, the representative first")
+        # How many rows each rule leaves, from the members to the universe.
+        names = (
+            "clusters", "members", "ambiguous_entries", "accession_rows", "valid_models_in_length_range",
+            "unique_model_ids", "uniprot_models_one_per_range", "models", "clusters_in_universe", "residues",
+        )  # fmt: skip
+        values = q("""SELECT (SELECT count(*) FROM clusters), (SELECT count(*) FROM members),
+            (SELECT count(*) FROM ambiguous), (SELECT count(*) FROM joined), (SELECT count(*) FROM models),
+            (SELECT count(*) FROM unique_models), (SELECT count(*) FROM universe_models),
+            count(*), count(DISTINCT rep_id), sum(model_length) FROM ranked""").fetchone()
+        counts = {
+            **dict(zip(names, map(int, values), strict=True)),
+            "exact_duplicate_member_rows": int(duplicates),
+        }
+        universe = _fingerprint(con, "ranked")
+        uncapped = universe if cap is None else _fingerprint(con, "universe_models")
+        _copy_parquet(con, "SELECT * FROM ranked ORDER BY global_rank", parquet_path)
     manifest = {
-        # v6: cap_order.
-        "schema_version": "afdb.production-universe.manifest.v6",
+        "schema_version": SCHEMAS["universe"],
         "created_at": utc_now(),
-        "source_commit": source_commit,
-        "sources": {"afdbclusters": members_doc["source"], "accession_ids": accession_record},
-        "source_paths_are_provenance_only": True,
-        "cluster_filter": gate.filter,
-        "model_length_min": min_length,
-        "model_length_max": max_length,
-        "ranking_seed": int(RANKING_SEED),
-        "ranking_definition": f"SHA256('{RANKING_SEED}\\t' + model_id) ASC, model_id ASC",
-        "universe": universe,
-        "max_members_per_cluster": cap,
+        "provenance": provenance(source_commit),
+        "parameters": parameters,
+        "selection": clusters_doc["parameters"],
+        "sources": {"summary": clusters_doc["source"]["summary"], **sources},
+        "ranking": RANKING_DEFINITION,
         "cap_order": CAP_DEFINITION if cap is not None else None,
-        "cluster_cap": {
-            "uncapped_model_count": uncapped_count,
-            "uncapped_universe": uncapped,
-            "clusters_over_cap": clusters_over_cap,
-            "models_dropped_by_cap": uncapped_count - model_count,
-        },
-        "cluster_count": cluster_count,
-        "member_count": member_count,
-        "model_count": model_count,
-        "total_residues": total_residues,
-        "unique_entry_id": stats[7],
-        "unique_rep_id": stats[8],
-        "ambiguous_entry_id_count": ambiguous,
-        "exact_duplicate_membership_count": members_doc["exact_duplicate_rows"],
-        "duplicate_model_id_count": model_rows - unique_rows,
-        "conflicting_model_id_count": conflicting,
-        "model_id_class": {
-            "excluded_model_count": id_class_count,
-            "excluded_by_reason": id_class_reasons,
-            "other_class_model_count": other_class_count,
-            "other_class_in_same_range_duplicates": other_class_duplicates,
-        },
-        "same_range_duplicates": {
-            "ranges_with_duplicates": duplicate_groups,
-            "dropped_model_count": duplicate_count,
-            "dropped_by_reason": reasons,
-        },
-        "multi_range_accessions": {
-            "accession_count": multi_range_accessions,
-            "model_count": multi_range_models,
-        },
-        "nmem_audit": members_doc["nmem_audit"],
-        "accession_join": {
-            "unambiguous_member_entries": entries,
-            "entries_with_accession_rows": joined_entries,
-            "entries_without_accession_rows": entries - joined_entries,
-            "accession_rows": joined_rows,
-            "invalid_model_rows": invalid_rows,
-            "out_of_length_range_rows": out_of_range,
-            "entries_with_models": entries_with_models,
-        },
-        "model_length_statistics": dict(
-            zip(("min", "mean", "median", "p90", "p95", "p99", "max"), stats[0:7], strict=True)
-        ),
-        "files": {name: {"name": path.name, "sha256": sha256_file(path)} for name, path in files.items()},
+        "universe": universe,
+        "uncapped_universe": uncapped,
+        "counts": counts,
+        "parquet_sha256": sha256_file(parquet_path),
     }
-    publish_json(manifest_path, manifest)
+    write_json(manifest_path, manifest)
     return manifest

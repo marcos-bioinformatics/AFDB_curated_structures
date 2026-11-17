@@ -1,0 +1,25 @@
+{
+  "created_at": "2026-11-17T19:46:00+00:00",
+  "files": {
+    "pae.parquet": "4690e23675c352b21bfce6578c0ba6ef2a05166c029691ef55eb3f2e525993c0"
+  },
+  "models": 200,
+  "pae_status": {
+    "OK": 200
+  },
+  "pae_version": {
+    "6": 200
+  },
+  "provenance": {
+    "afdb_version": "1.0.0",
+    "source_commit": "a860cd6"
+  },
+  "run": {
+    "download": null,
+    "import": {
+      "imported": 200,
+      "skipped": {}
+    }
+  },
+  "schema_version": "afdb.pae.v1"
+}

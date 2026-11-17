@@ -10,7 +10,7 @@ abstract: >-
   parses their mmCIF files with per-model and per-residue metadata, and lets the user filter them.
 authors:
   - alias: marcos-bioinformatics
-version: 0.2.0
+version: 1.0.0
 license: MIT
 repository-code: "https://github.com/marcos-bioinformatics/afdb-curated-structures"
 keywords:
@@ -213,20 +213,6 @@ references:
     end: 246
     year: 2024
     doi: 10.1038/s41587-023-01773-0
-  - type: article
-    title: MMseqs2 enables sensitive protein sequence searching for the analysis of massive data sets
-    authors:
-      - family-names: Steinegger
-        given-names: Martin
-      - family-names: Söding
-        given-names: Johannes
-    journal: Nature Biotechnology
-    volume: 35
-    issue: "11"
-    start: 1026
-    end: 1028
-    year: 2017
-    doi: 10.1038/nbt.3988
   - type: article
     title: >-
       Dictionary of protein secondary structure: pattern recognition of hydrogen-bonded and

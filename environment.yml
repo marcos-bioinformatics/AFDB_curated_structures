@@ -18,20 +18,17 @@ channels:
 dependencies:
   - python=3.11
   - pip
-  # [project.dependencies] of pyproject.toml (conda-forge names python-duckdb and pyyaml).
+  # [project.dependencies] of pyproject.toml (conda-forge names python-duckdb).
   - python-duckdb==1.5.2
   - gemmi==0.7.3
   - httpx==0.28.1
   - numpy==1.26.4
   - pandas==2.2.2
-  - psutil==7.2.2
   - pyarrow==24.0.0
-  - pyyaml==6.0.1
-  - tqdm==4.67.3
-  # mkdssp (DSSP >= 4, mmCIF input): secondary structure in the parse of afdb batch run (dssp block).
+  # mkdssp (DSSP >= 4, mmCIF input): secondary structure in the parse of afdb batch run.
   # 4.5.8 is the last conda-forge DSSP built against numpy 1.x; 4.6 needs numpy 2. It ships a
   # 500 MB compound dictionary that makes each run slow: the parse runs it with the small subset
-  # it also ships (dssp.small_compound_dictionary, docs/OPERATIONS.md).
+  # it also ships (afdb.dssp.small_dictionary_dir).
   - dssp==4.5.8
   # The [dev] extra: test suite and formatter/linter.
   - pytest==9.1.1

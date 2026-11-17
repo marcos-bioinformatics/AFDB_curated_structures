@@ -1,0 +1,81 @@
+{
+  "batch_id": "b000",
+  "counts": {
+    "download_failed": {
+      "definitive": {},
+      "transient": {}
+    },
+    "downloaded_by_version": {
+      "6": 200
+    },
+    "models": 200,
+    "parse": {
+      "PARSED_OK": 200
+    },
+    "pending_download": 0,
+    "pending_parse": 0
+  },
+  "created_at": "2026-11-17T19:45:44+00:00",
+  "global_rank_end": 100200,
+  "global_rank_start": 100001,
+  "model_count": 200,
+  "models": {
+    "model_count": 200,
+    "schema_version": "afdb.universe.v1",
+    "sha256": "a93b51769416f9f6a150ab75e36d3e81afa2a4789ee3f729b8c143ef6be7c1f1"
+  },
+  "models_sha256": "db7f68db8e4eb32c6bb2729006d6088387795633f08e298950e9d58b55fc8ab1",
+  "options": {
+    "dssp": true
+  },
+  "parameters": {
+    "count": 200,
+    "dssp": true,
+    "rank_start": 100001,
+    "universe_sha256": "da01a8452432e1ce824595ae9d2e20dfa336d6cf25054cdaa86b03fa3acd1887"
+  },
+  "provenance": {
+    "afdb_version": "1.0.0",
+    "source_commit": "a860cd6"
+  },
+  "runs": [
+    {
+      "finished_at": "2026-11-17T19:45:45+00:00",
+      "import": {
+        "imported_by_version": {
+          "6": 200
+        },
+        "skipped": {
+          "NOT_IN_BATCH": 800
+        }
+      },
+      "provenance": {
+        "afdb_version": "1.0.0",
+        "source_commit": "a860cd6"
+      }
+    },
+    {
+      "download": null,
+      "finished_at": "2026-11-17T19:45:59+00:00",
+      "parsed": 200,
+      "provenance": {
+        "afdb_version": "1.0.0",
+        "source_commit": "a860cd6"
+      },
+      "retry_failed": false,
+      "seconds": 13.3
+    }
+  ],
+  "schema_version": "afdb.batch.v1",
+  "status": "COMPLETE",
+  "transient_accepted": 0,
+  "universe": {
+    "fingerprint": {
+      "model_count": 203138,
+      "schema_version": "afdb.universe.v1",
+      "sha256": "190a9c15ee549343678bd7c0f27d47281de77c33af76835b37bc8c173b335024"
+    },
+    "parquet": "../../../universo/universe_k1.parquet",
+    "parquet_sha256": "da01a8452432e1ce824595ae9d2e20dfa336d6cf25054cdaa86b03fa3acd1887"
+  }
+}

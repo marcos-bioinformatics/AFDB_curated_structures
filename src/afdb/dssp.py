@@ -1,23 +1,15 @@
 """Secondary structure of each model with DSSP (the external mkdssp executable, version >= 4).
 
-The parse workers run mkdssp on the CIF of every parsed model. Its classic output is mapped onto
-the parsed residues by author chain, residue number and insertion code, so dssp_ss8 holds one
-code per residue of the backbone arrays, in their order:
-  H alpha helix, G 3-10 helix, I pi helix, E strand, B isolated bridge, T turn, S bend, - none.
-DSSP 4 also assigns the polyproline II helix 'P', only to residues it leaves without any other
-state; it is written '-' to keep the classic 8 states. The model fractions, over all residues,
-are helix H+G+I, strand E+B and coil (the rest).
+The parse runs mkdssp on the CIF of every model and maps its classic output onto the parsed
+residues by author chain, residue number and insertion code: dssp_ss8 has one code per residue,
+H alpha helix, G 3-10 helix, I pi helix, E strand, B bridge, T turn, S bend, - none (DSSP 4's
+polyproline 'P' is written '-'). The fractions over all residues are helix H+G+I, strand E+B and
+coil (the rest). DSSP is metadata, not a filter: on a failure the model keeps null DSSP fields.
 
-DSSP is metadata, not a filter: a model on which DSSP fails keeps its parse status, with null
-dssp_ss8 and fractions and a dssp_status other than OK (see WARNING_STATUSES).
-
-libcifpp, the library behind mkdssp, reads the compound of every residue type from
-components.cif in its data directory. The conda-forge builds ship the whole Chemical Component
-Dictionary there (about 500 MB), and mkdssp opens it once per residue type: more than a second
-per model. They also ship ccd-subset.cif, with the 20 standard amino acids. By default mkdssp
-runs with a private data directory in which that subset is components.cif (see
-small_dictionary_dir): the same output in about a tenth of the time. A model on which that run
-fails or does not align is run again with the full dictionary before it counts as a failure.
+The conda-forge mkdssp reads a 500 MB compound dictionary once per residue type (more than a
+second per model); it also ships ccd-subset.cif, the 20 standard amino acids. small_dictionary_dir
+makes mkdssp use that subset, ten times faster with the same output; a model it fails on is run
+again with the full dictionary.
 """
 
 from __future__ import annotations
@@ -33,12 +25,11 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from .config import ConfigurationError
+from .common import UsageError
 
-DEFAULT_EXECUTABLE = "mkdssp"
-DEFAULT_TIMEOUT_SECONDS = 120.0
+EXECUTABLE = "mkdssp"
+TIMEOUT_SECONDS = 120.0
 MINIMUM_MAJOR_VERSION = 4
-CONFIG_KEYS = ("enabled", "executable", "timeout_seconds", "small_compound_dictionary")
 # libcifpp data directory: the environment variable that selects it and the files in it.
 DATA_DIR_VARIABLE = "LIBCIFPP_DATA_DIR"
 COMPOUND_DICTIONARY = "components.cif"
@@ -46,11 +37,10 @@ COMPOUND_SUBSET = "ccd-subset.cif"
 HELIX, STRAND = frozenset("HGI"), frozenset("EB")
 # Column 17 of the classic DSSP format -> 8-state code.
 CLASSIC_TO_SS8 = {**{code: code for code in "HGIEBTS"}, " ": "-", "P": "-"}
-# dssp_status: OK (every parsed residue has its DSSP state), DISABLED (dssp.enabled is false),
-# TIMEOUT (mkdssp ran longer than dssp.timeout_seconds), FAILED (mkdssp did not start or exited
-# with an error) or UNALIGNED (the DSSP residues are not exactly the parsed residues). The last
-# three are counted as DSSP warnings in the parse summary; none of them excludes a model.
-WARNING_STATUSES = frozenset({"TIMEOUT", "FAILED", "UNALIGNED"})
+# dssp_status: OK (every parsed residue has its DSSP state), DISABLED (afdb batch prepare
+# --no-dssp), TIMEOUT (mkdssp ran longer than TIMEOUT_SECONDS), FAILED (mkdssp did not start or
+# exited with an error) or UNALIGNED (the DSSP residues are not exactly the parsed residues). None
+# of them excludes a model.
 MODEL_FIELDS = (
     "dssp_fraction_helix",
     "dssp_fraction_strand",
@@ -60,61 +50,28 @@ MODEL_FIELDS = (
 )
 
 
-def settings(config: Mapping[str, Any]) -> dict[str, Any]:
-    """The dssp block of a step3_parse config, resolved once before the workers start.
-
-    Optional keys: enabled (default true), executable (default mkdssp, looked up on PATH),
-    timeout_seconds per model (default 120) and small_compound_dictionary (default true: run
-    mkdssp with the small compound dictionary when its libcifpp ships one). With DSSP enabled, an
-    executable that is missing, does not run or is older than version 4 is a configuration error.
-    """
-    block = config.get("dssp")
-    block = {} if block is None else block
-    if not isinstance(block, Mapping):
-        raise ConfigurationError("dssp must be a mapping")
-    unknown = sorted(set(block) - set(CONFIG_KEYS))
-    if unknown:
-        raise ConfigurationError(f"unknown dssp keys: {', '.join(map(str, unknown))}")
-    enabled = block.get("enabled", True)
-    if type(enabled) is not bool:
-        raise ConfigurationError(f"dssp.enabled must be true or false: {enabled!r}")
+def settings(enabled: bool = True) -> dict[str, Any]:
+    """The DSSP settings of a parse, resolved once before the workers start: mkdssp on PATH, of
+    version 4 or later (UsageError otherwise), with the small compound dictionary when its
+    libcifpp ships one. enabled=False parses without DSSP (dssp_status DISABLED)."""
     if not enabled:
         return {"enabled": False}
-    executable = block.get("executable", DEFAULT_EXECUTABLE)
-    timeout = block.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
-    if not isinstance(executable, str) or not executable.strip():
-        raise ConfigurationError(f"dssp.executable must be a command name or path: {executable!r}")
-    if type(timeout) not in (int, float) or not timeout > 0:
-        raise ConfigurationError(f"dssp.timeout_seconds must be a positive number: {timeout!r}")
-    small = block.get("small_compound_dictionary", True)
-    if type(small) is not bool:
-        raise ConfigurationError(f"dssp.small_compound_dictionary must be true or false: {small!r}")
-    found = shutil.which(executable)
+    found = shutil.which(EXECUTABLE)
     if found is None:
-        raise ConfigurationError(
-            f"dssp.enabled is true but the DSSP executable {executable!r} was not found: install "
-            "DSSP >= 4 (conda install -c conda-forge dssp, or apt install dssp), point "
-            "dssp.executable to mkdssp, or set dssp.enabled: false"
+        raise UsageError(
+            "DSSP (mkdssp >= 4) was not found on PATH: install it (conda install -c conda-forge dssp, "
+            "or apt install dssp), or prepare the batch with --no-dssp"
         )
     found = os.path.abspath(found)
-    return {
-        "enabled": True,
-        "executable": found,
-        "version": executable_version(found),
-        "timeout_seconds": float(timeout),
-        "data_dir": small_dictionary_dir(found) if small else None,
-    }
+    version, data_dir = executable_version(found), small_dictionary_dir(found)
+    return {"enabled": True, "executable": found, "version": version, "timeout_seconds": TIMEOUT_SECONDS,
+            "data_dir": data_dir}  # fmt: skip
 
 
 def small_dictionary_dir(executable: str) -> str | None:
-    """A libcifpp data directory whose components.cif is the small subset; None if not applicable.
-
-    The source is LIBCIFPP_DATA_DIR or, without it, share/libcifpp next to the executable's bin
-    directory. It applies only when the source holds both components.cif and ccd-subset.cif. The
-    directory is made once per source under the temporary directory, owned by this user, with
-    symbolic links to the files of the source (mmCIF dictionaries included); it is safe to make
-    it from several processes at once.
-    """
+    """A libcifpp data directory (LIBCIFPP_DATA_DIR, else share/libcifpp of the executable's
+    prefix) whose components.cif is the small subset, None without both files: symbolic links in a
+    directory of this user under the temporary directory, safe to make from several processes."""
     source = Path(
         os.environ.get(DATA_DIR_VARIABLE) or Path(executable).resolve().parent.parent / "share/libcifpp"
     )
@@ -149,24 +106,18 @@ def small_dictionary_dir(executable: str) -> str | None:
 def executable_version(executable: str) -> str:
     """The version printed by `executable --version`, which must be DSSP 4 or later."""
     try:
-        done = subprocess.run(
-            [executable, "--version"],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=60,
-        )
+        options = {"capture_output": True, "encoding": "utf-8", "errors": "replace", "timeout": 60}
+        done = subprocess.run([executable, "--version"], stdin=subprocess.DEVNULL, **options)
     except (OSError, subprocess.SubprocessError) as exc:
-        raise ConfigurationError(f"the DSSP executable {executable} does not run: {exc}") from exc
+        raise UsageError(f"the DSSP executable {executable} does not run: {exc}") from exc
     output = f"{done.stdout}\n{done.stderr}".strip()
     match = re.search(r"\b(\d+)\.\d+(?:\.\d+)*\b", output)
     if done.returncode != 0 or match is None:
-        raise ConfigurationError(
+        raise UsageError(
             f"{executable} --version gave no DSSP version (exit {done.returncode}): {output[:200]!r}"
         )
     if int(match.group(1)) < MINIMUM_MAJOR_VERSION:
-        raise ConfigurationError(
+        raise UsageError(
             f"{executable} is DSSP {match.group(0)}: DSSP >= {MINIMUM_MAJOR_VERSION} is required "
             "(mmCIF input and --output-format)"
         )
@@ -174,11 +125,8 @@ def executable_version(executable: str) -> str:
 
 
 def classic_records(text: str) -> list[tuple[str, str, str, str, str]]:
-    """(chain, residue number, insertion code, amino acid, state) of each residue of classic output.
-
-    Fixed columns of the classic format: 6-10 residue number, 11 insertion code, 12 chain,
-    14 amino acid ('!' marks a chain break line, not a residue) and 17 the state.
-    """
+    """(chain, residue number, insertion code, amino acid, state) of each residue of classic output:
+    columns 6-10, 11, 12, 14 ('!' marks a chain break line, not a residue) and 17."""
     lines = text.splitlines()
     start = next((i for i, line in enumerate(lines) if line.startswith("  #  RESIDUE")), None)
     if start is None:
@@ -193,12 +141,9 @@ def classic_records(text: str) -> list[tuple[str, str, str, str, str]]:
 def align(
     records: Sequence[tuple[str, str, str, str, str]], residues: Sequence[Mapping[str, Any]]
 ) -> str | None:
-    """The 8-state string in residue order; None unless the DSSP residues are exactly the parsed ones.
-
-    Each DSSP residue must match one parsed residue by author chain, residue number and
-    insertion code, with the same amino acid (DSSP writes bridged cysteines in lower case and
-    other residues as X), and every parsed residue must have a state.
-    """
+    """The 8-state string in residue order; None unless the DSSP residues are exactly the parsed
+    ones, matched by author chain, number and insertion code, with the same amino acid (DSSP writes
+    bridged cysteines in lower case and other residues as X)."""
     keys = [(str(r["auth_chain"]), str(r["auth_seq"]), str(r["ins"] or "")) for r in residues]
     position = {key: index for index, key in enumerate(keys)}
     if len(position) != len(keys) or len(records) != len(keys):

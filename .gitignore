@@ -40,7 +40,7 @@ envs/
 /scratch/
 /reports/
 /afdb_demo/
-/.afdb-step3.lock
+/.afdb-batch.lock
 
 # Data and state files anywhere (the test fixtures in tests/data are tracked)
 *.parquet
