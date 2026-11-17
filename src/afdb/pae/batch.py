@@ -11,8 +11,8 @@ The core batch files are only read.
 from __future__ import annotations
 
 import json
-import sqlite3
 import traceback
+from collections import Counter
 from collections.abc import Mapping
 from contextlib import closing
 from pathlib import Path
@@ -35,7 +35,8 @@ from ..config import (
     sha256_file,
 )
 from ..download import RATE_LIMIT_DEFAULTS
-from ..state import ProcessLock
+from ..export import DOWNLOAD_STATE as CIF_DOWNLOAD_STATE
+from ..state import ProcessLock, coordinates_versions, read_only
 from ..universe import read_universe, universe_fingerprint
 from . import (
     DOWNLOAD_STATE,
@@ -46,6 +47,7 @@ from . import (
     PAE_MANIFEST,
     PIPELINE_VERSION,
     STORAGE,
+    pae_path,
 )
 from .download import CONCURRENCY, MAX_PAE_TOLERANCE, VALIDATED, download
 from .eligibility import STEP3_COLUMNS, evaluate
@@ -56,7 +58,8 @@ OUTPUTS = {"pae_metadata_parquet": METADATA_PARQUET, "pae_metadata_csv": METADAT
 
 
 def _inputs(batch_root: Path, manifest: Mapping[str, Any]) -> tuple[dict[str, Any], pd.DataFrame]:
-    """The batch universe and the eligibility of every model of the step-3 metadata."""
+    """The batch universe and the eligibility of every model of the step-3 metadata; the PAE of
+    each one is that of the version of its coordinates."""
     path = _cif_only_config(batch_root, manifest)["model_metadata"]
     try:
         universe = read_universe(path)
@@ -67,7 +70,17 @@ def _inputs(batch_root: Path, manifest: Mapping[str, Any]) -> tuple[dict[str, An
     missing = sorted(set(STEP3_COLUMNS) - set(pq.read_schema(path).names))
     if missing:
         raise IntegrityError(f"{path} lacks the columns {missing}")
-    return universe, evaluate(pq.read_table(path, columns=list(STEP3_COLUMNS)).to_pandas())
+    frame = pq.read_table(path, columns=list(STEP3_COLUMNS)).to_pandas()
+    versions = coordinates_versions(batch_root / CIF_DOWNLOAD_STATE)
+    frame["coordinates_version"] = frame.model_id.map(versions).fillna(frame.model_version.astype(str))
+    imported = [
+        model_id
+        for model_id, version, own in frame[["model_id", "coordinates_version", "model_version"]].itertuples(
+            index=False
+        )
+        if version != str(own) and pae_path(batch_root / STORAGE, model_id, version).is_file()
+    ]
+    return universe, evaluate(frame, imported=imported)
 
 
 def _excluded(eligibility: pd.DataFrame) -> dict[str, int]:
@@ -90,17 +103,17 @@ def _output_lines() -> list[str]:
 
 def _plan(batch_root: Path, eligibility: pd.DataFrame, approved: bool) -> list[str]:
     """What a real run would download and parse, read without writing anything."""
-    eligible = set(eligibility.model_id[eligibility.exclusion_reason.isna()])
-    validated, path = 0, batch_root / DOWNLOAD_STATE
+    ok = eligibility[eligibility.exclusion_reason.isna()]
+    eligible, imported = set(ok.model_id), set(ok.model_id[ok.pae_version.ne(ok.model_version)])
+    validated, path = set(), batch_root / DOWNLOAD_STATE
     if path.is_file():
-        # immutable: unlike mode=ro alone, SQLite creates no -wal or -shm file next to the state.
-        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro&immutable=1", uri=True)) as state:
+        with closing(read_only(path)) as state:
             query = state.execute("SELECT model_id FROM downloads WHERE state=?", (VALIDATED,))
-            validated = sum(model_id in eligible for (model_id,) in query)
+            validated = eligible & {model_id for (model_id,) in query}
     return [
         f"  eligible  {_eligible_line(eligibility)}",
-        f"  download  {len(eligible) - validated} PAE files to download, {validated} already validated "
-        f"(concurrency {CONCURRENCY})",
+        f"  download  {len(eligible - validated - imported)} PAE files to download, {len(validated)} already "
+        f"validated, {len(imported - validated)} imported with their coordinates (concurrency {CONCURRENCY})",
         f"  parse     {len(eligible)} models",
         "  approval  " + ("--yes given" if approved else "missing: the real run needs --yes"),
     ]
@@ -143,6 +156,10 @@ def _record(
             "excluded_models": sum(excluded.values()),
             "exclusion_counts_by_reason": excluded,
             "pae_models": len(ok),
+            # The PAE of each model is that of the version of its coordinates (v4: imported).
+            "pae_models_by_version": dict(
+                sorted(Counter(eligibility.set_index("model_id").pae_version[ok]).items())
+            ),
             "download_failed": downloaded["failed"],
             "download_failure_counts_by_reason": downloaded["failure_counts_by_reason"],
         },

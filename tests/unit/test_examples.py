@@ -16,12 +16,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from afdb import split
-from afdb.batch import BATCH_MANIFEST_SCHEMA, DATASET_SCHEMA_VERSION
+from afdb.batch import BATCH_MANIFEST_SCHEMA, DATASET_SCHEMA_VERSION, SELECTION_COLUMNS
 from afdb.config import sha256_file
 from afdb.export import (
     COMPACT_COLUMNS,
     EXCLUSION_SCHEMA,
+    EXPORT_CONTRACT_SCHEMA_VERSION,
     MANIFEST_SCHEMA_VERSION,
     PROVENANCE_FILE,
     PROVENANCE_SCHEMA,
@@ -41,9 +41,7 @@ PROVENANCE = FINAL / PROVENANCE_FILE
 TRAINING_MANIFEST = FINAL / "training_backbone_manifest.json"
 TRAINING_SAMPLE = FINAL / "training_backbone_shards" / "backbone-00000.first20.parquet"
 DATASET_MANIFEST = EXAMPLES / "dataset_manifest.json"
-MODEL_SPLIT = EXAMPLES / "split" / split.MODEL_SPLIT
-SPLIT_MANIFEST = EXAMPLES / "split" / split.MANIFEST
-LEAKAGE_PAIRS = EXAMPLES / "split" / split.LEAKAGE_PAIRS
+SELECTION = EXAMPLES / "dataset_manifest_models.parquet"
 PAE_METADATA = EXAMPLES / "pae" / "step4c_pae_metadata.csv"
 PAE_MATRIX = EXAMPLES / "pae" / "AF-A0A401H930-F1-predicted_aligned_error_v6.json.gz"
 FILES = [
@@ -56,9 +54,7 @@ FILES = [
     TRAINING_MANIFEST,
     TRAINING_SAMPLE,
     DATASET_MANIFEST,
-    MODEL_SPLIT,
-    SPLIT_MANIFEST,
-    LEAKAGE_PAIRS,
+    SELECTION,
     PAE_METADATA,
     PAE_MATRIX,
 ]
@@ -92,7 +88,8 @@ def test_batch_manifest_is_a_complete_reconciled_batch(batch, compact):
     assert batch["status"] == "COMPLETE"
     assert batch["requested_count"] == batch["global_rank_end"] - batch["global_rank_start"] + 1
     assert batch["requested_count"] == batch["active_universe"]["model_count"] + batch["excluded_count"]
-    assert batch["training_model_count"] == batch["active_universe"]["model_count"] == len(compact)
+    assert batch["active_model_count"] == batch["active_universe"]["model_count"] == len(compact)
+    assert batch["export_contract_schema"] == EXPORT_CONTRACT_SCHEMA_VERSION
     # No permanent failure: no definitive and no transient download failure to accept.
     failures = batch["permanent_failures"]
     assert failures["total"] == failures["download"] + failures["parse"] == 0
@@ -124,7 +121,8 @@ def test_compact_csv_has_the_export_columns(batch, compact):
     assert compact.model_id.is_unique and compact.model_id.is_monotonic_increasing
     assert set(compact.cif_parse_status) == {"PARSED_OK"}
     assert set(compact.final_status) == {"COMPLETE"}
-    assert (compact.cif_plddt_mean >= batch["min_model_plddt"]).all()
+    # Every PARSED_OK model, whatever its pLDDT: afdb batch finalize selects.
+    assert "min_model_plddt" not in batch
 
 
 def test_exclusions_have_the_export_columns(batch, compact):
@@ -153,7 +151,7 @@ def test_exclusions_have_the_export_columns(batch, compact):
     assert sha256_file(EXCLUSIONS) == batch["hashes"]["exclusions"]
     assert len(exclusions) == batch["excluded_count"]
     assert not set(exclusions.model_id) & set(compact.model_id)
-    assert set(exclusions.exclusion_stage) <= {"download", "parse", "training_policy"}
+    assert set(exclusions.exclusion_stage) <= {"download", "parse"}
     assert exclusions.exclusion_reason.notna().all()
 
 
@@ -185,61 +183,17 @@ def test_dataset_manifest_finalizes_the_batch(batch):
     assert dataset["batches_with_accepted_transient_failures"] == []
     # Paths relative to the manifest's directory: the training shard of b000, as in this folder.
     assert dataset["batches"][0]["batch_root"] == batch["batch_id"]
-    shard = dataset["training_shards"][0]["path"]
+    shard = dataset["shards"][0]["path"]
     assert shard == f"{batch['batch_id']}/final/training_backbone_shards/backbone-00000.parquet"
     assert (EXAMPLES / shard).parent == TRAINING_SAMPLE.parent
-
-
-def test_split_outputs_have_the_split_schemas(compact):
-    manifest = _json(SPLIT_MANIFEST)
-    assert manifest["schema_version"] == split.SCHEMA_VERSION
-    assert manifest["status"] == "AUDITED"
-    models = pq.read_table(MODEL_SPLIT).to_pandas()
-    assert list(models.columns) == [
-        "model_id",
-        "rep_id",
-        "split",
-        "initial_split",
-        "in_universe",
-        "batch_id",
-        "batch_root",
-        *split.SIMILARITY_COLUMNS,
-        "val_tier",
-        "test_tier",
-        "tier_provisional",
-    ]
-    # One batch audited with --batch-root: the tiers are provisional, relative to the universe.
-    tiers = manifest["tiers"]
-    assert (tiers["scope"], tiers["provisional"]) == ("audited_batches", True)
-    coverage = tiers["train_coverage"]
-    assert coverage["audited_train_models"] == int((models.split == "train").sum())
-    assert coverage["audited_train_fraction"] == coverage["universe_train_model_fraction"] < 0.001
-    assert models.tier_provisional[models.split != "train"].all()
-    assert tiers["fold_novel_search"] == "exhaustive" and tiers["fold_novel_check"]["ran"]
-    assert set(models.struct_best_search.dropna()) <= {"prefilter", "exhaustive"}
-    # Every active model of the batch is audited once.
-    assert models.model_id.tolist() == compact.model_id.tolist()
-    assert set(models.split) <= set(split.SPLITS)
-    final = {name: count for name, count in manifest["counts"]["audited"]["models"]["final"].items() if count}
-    assert models.split.value_counts().to_dict() == final
-    for name in split.HELD_OUT:
-        tiers = models.loc[models.split == name, f"{name}_tier"]
-        assert set(tiers) <= set(split.TIERS)
-    pairs = pd.read_csv(LEAKAGE_PAIRS, sep="\t")
-    assert list(pairs.columns) == split.PAIR_COLUMNS
-    assert len(pairs) == sum(manifest["audit"]["leak_pairs"].values())
-    assert (
-        set(pairs.search) <= {"prefilter", "exhaustive"}
-        and not pairs.enforced[pairs.search == "exhaustive"].any()
-    )
-    # The files of the run, unchanged; batch_root relative to split/.
-    for path in (MODEL_SPLIT, LEAKAGE_PAIRS):
-        assert sha256_file(path) == manifest["outputs"][path.name]
-    assert (
-        set(models.batch_root)
-        == {"../b000"}
-        == {batch["batch_root"] for batch in manifest["audit"]["batches"]}
-    )
+    # The selected models: those with a mean pLDDT of at least min_model_plddt, where to read them.
+    selected = pq.read_table(SELECTION).to_pandas()
+    assert list(selected.columns) == SELECTION_COLUMNS
+    assert dataset["selected_models"]["path"] == SELECTION.name
+    assert sha256_file(SELECTION) == dataset["selected_models"]["sha256"]
+    assert len(selected) == dataset["selected_total"] == dataset["batches"][0]["selected_count"]
+    assert (selected.cif_plddt_mean >= dataset["min_model_plddt"]).all()
+    assert set(selected.shard) == {shard} and selected.shard_row.tolist() == list(range(len(selected)))
 
 
 def test_pae_sample_has_the_step4_metadata_columns():

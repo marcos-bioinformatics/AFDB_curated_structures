@@ -17,6 +17,9 @@ import pyarrow.parquet as pq
 UNIVERSE_SCHEMA_VERSION = "afdb.universe.v1"
 UNIVERSE_KEY = b"afdb.universe"
 PARENT_UNIVERSE_KEY = b"afdb.parent_universe"
+# The cap order of a capped universe (CAP_DEFINITION), in its Parquet and its manifest; a universe
+# that left models out by the cap without it was capped by global rank, a biased sample.
+CAP_KEY = b"afdb.cap_order"
 MODEL_RECORD_FIELDS = (
     "model_id",
     "accession",
@@ -131,49 +134,69 @@ def stored_universe(path: Path) -> dict[str, Any] | None:
 
 
 # The production universe: the members of `afdb members` joined to their AFDB models in
-# accession_ids.csv (accession, model_start, model_end, model_id, model_version), length 40-1200,
-# one row per model_id, only AF-<accession>-F<n> model IDs and one model per accession and residue
-# range (the highest model_version), ranked by SHA256(RANKING_SEED + "\t" + model_id); optionally
-# at most K models per cluster.
-def cap_suffix(max_members_per_cluster: int | None) -> str:
-    """'' for the full universe, '_k<K>' for one capped at K models per cluster."""
-    if max_members_per_cluster is None:
-        return ""
-    if type(max_members_per_cluster) is not int or max_members_per_cluster < 1:
-        raise ValueError(f"max_members_per_cluster must be a positive integer: {max_members_per_cluster!r}")
-    return f"_k{max_members_per_cluster}"
+# accession_ids.csv (accession, model_start, model_end, model_id, model_version), of 40-1200
+# residues by default, one row per model_id, only AF-<accession>-F<n> model IDs and one model per
+# accession and residue range (the highest model_version), ranked by
+# SHA256(RANKING_SEED + "\t" + model_id); optionally at most K models per cluster.
+MODEL_LENGTH_MIN, MODEL_LENGTH_MAX = 40, 1_200
 
 
-def universe_file(tag: str, max_members_per_cluster: int | None = None) -> str:
-    """The production universe Parquet of the cluster gate `tag` (see afdb.clusters) and cap K."""
-    return f"afdb_production_model_universe_{tag}{cap_suffix(max_members_per_cluster)}.parquet"
+def universe_suffix(
+    max_members_per_cluster: int | None = None,
+    min_length: int = MODEL_LENGTH_MIN,
+    max_length: int = MODEL_LENGTH_MAX,
+) -> str:
+    """'' for the full universe of the default lengths; other lengths add '_len<min>-<max>', a cap
+    of K models per cluster '_k<K>'."""
+    cap = max_members_per_cluster
+    if cap is not None and (type(cap) is not int or cap < 1):
+        raise ValueError(f"max_members_per_cluster must be a positive integer: {cap!r}")
+    if not (type(min_length) is int and type(max_length) is int and 1 <= min_length <= max_length):
+        raise ValueError(f"lengths must be integers with 1 <= min <= max: {min_length!r}, {max_length!r}")
+    lengths = (min_length, max_length) != (MODEL_LENGTH_MIN, MODEL_LENGTH_MAX)
+    return (f"_len{min_length}-{max_length}" if lengths else "") + (f"_k{cap}" if cap else "")
 
 
-def universe_files(tag: str, max_members_per_cluster: int | None = None) -> tuple[str, str, str, str]:
-    """The universe Parquet, its manifest, its same-range duplicates TSV and its model ID class
-    exclusions TSV; a cap K adds _k<K>."""
-    suffix = cap_suffix(max_members_per_cluster)
+def universe_files(
+    tag: str, max_members_per_cluster: int | None = None, **lengths: int
+) -> tuple[str, str, str, str]:
+    """The universe Parquet of the cluster gate `tag` (see afdb.clusters), its manifest, its
+    same-range duplicates TSV and its model ID class exclusions TSV, with the suffix of the cap K
+    and the lengths (min_length, max_length), universe_suffix."""
+    suffix = universe_suffix(max_members_per_cluster, **lengths)
     return (
-        universe_file(tag, max_members_per_cluster),
+        f"afdb_production_model_universe_{tag}{suffix}.parquet",
         f"production_universe_manifest{suffix}.json",
         f"same_range_duplicates_{tag}{suffix}.tsv.gz",
         f"model_id_class_exclusions_{tag}{suffix}.tsv.gz",
     )
 
 
-UNIVERSE = universe_file("avgplddt_gt85")  # the default gate, afdb.clusters.DEFAULT_GATE_TAG
-UNIVERSE_MANIFEST = "production_universe_manifest.json"
-SAME_RANGE_DUPLICATES, MODEL_ID_CLASS_EXCLUSIONS = universe_files("avgplddt_gt85")[2:]
-MODEL_LENGTH_MIN, MODEL_LENGTH_MAX = 40, 1_200
+# The default gate, afdb.clusters.DEFAULT_GATE_TAG.
+UNIVERSE, UNIVERSE_MANIFEST, SAME_RANGE_DUPLICATES, MODEL_ID_CLASS_EXCLUSIONS = universe_files(
+    "avgplddt_gt85"
+)
 RANKING_SEED = "20260809"
-# length_bin of every model: its own length, model_end - model_start + 1 (afdb split stratifies
-# the clusters by another bin, rep_length_bin, of the representative's length).
-LENGTH_BINS = ((40, 49), (50, 99), (100, 199), (200, 399), (400, 799), (800, 1200))
+# length_bin of every model: its own length, model_end - model_start + 1, in bins that start at
+# these lengths, the first at the minimum length and the last up to the maximum.
+LENGTH_BIN_STARTS = (50, 100, 200, 400, 800)
+
+
+def length_bins(low: int, high: int) -> list[tuple[int, int]]:
+    """The (first, last) lengths of each length_bin: with 40 and 1,200, 40-49, 50-99 ... 800-1200."""
+    starts = [low, *(start for start in LENGTH_BIN_STARTS if low < start <= high)]
+    return list(zip(starts, [start - 1 for start in starts[1:]] + [high], strict=True))
+
+
 VALID_MODEL = (
     "coalesce(model_id <> '' AND try_cast(model_version AS BIGINT) > 0 "
     "AND model_start >= 1 AND model_end >= model_start, false)"
 )
 RANK_ORDER = f"sha256('{RANKING_SEED}' || chr(9) || model_id), model_id"
+# The cap keeps the representative's models first, then the others in an order of their own,
+# independent of the rank (another hash), so that the models kept are not those of the first ranks.
+CAP_ORDER = f"sha256('{RANKING_SEED}' || chr(9) || 'cap' || chr(9) || model_id), model_id"
+CAP_DEFINITION = f"is_representative DESC, SHA256('{RANKING_SEED}\\tcap\\t' + model_id) ASC, model_id ASC"
 # The AFDB UniProt model ID class, AF-<accession>-F<n> with the model's own accession: the models
 # the AFDB Foldseek clusters were computed on. accession_ids.csv also lists models of other ID
 # schemes (in AFDB v6, AF-<number> models of ColabFold, often homodimers); the universe leaves them out.
@@ -217,12 +240,16 @@ def materialize(
     memory_limit: str = "4GB",
     threads: int = 8,
     max_members_per_cluster: int | None = None,
+    min_length: int = MODEL_LENGTH_MIN,
+    max_length: int = MODEL_LENGTH_MAX,
 ) -> dict[str, Any]:
-    """Join the members in output_dir to accession_ids.csv and write the ranked universe.
+    """Join the members in output_dir to accession_ids.csv and write the ranked universe of the
+    models of min_length to max_length residues.
 
     With ``max_members_per_cluster`` K, each cluster keeps at most K models, its representative's
-    first, then by global rank, and the outputs carry the suffix _k<K>; by default every member is
-    kept. docs/OPERATIONS.md ("Production universe") states the rules.
+    first, then in CAP_ORDER; by default every member is kept. Other lengths and a cap add their
+    suffix to the outputs (universe_suffix). docs/OPERATIONS.md ("Production universe") states the
+    rules.
     """
     from .clusters import (
         cluster_files,
@@ -244,14 +271,15 @@ def materialize(
     if not source_commit.strip():
         raise ValueError("source_commit must be non-empty")
     cap = max_members_per_cluster
-    cap_suffix(cap)
+    lengths = {"min_length": min_length, "max_length": max_length}
+    universe_suffix(cap, **lengths)
     output_dir = output_dir.expanduser().resolve()
     accessions = accessions.expanduser().resolve()
     gate, clusters_doc = find_gate(output_dir)
     members_name, member_summary_name, ambiguous_name = member_files(gate.tag)
     members_doc = read_json(output_dir / member_summary_name)
     universe_path, manifest_path, duplicates_path, id_class_path = (
-        output_dir / name for name in universe_files(gate.tag, cap)
+        output_dir / name for name in universe_files(gate.tag, cap, **lengths)
     )
     refuse_existing(universe_path, manifest_path, duplicates_path, id_class_path)
     clusters_path, members_path = output_dir / cluster_files(gate.tag)[0], output_dir / members_name
@@ -261,7 +289,8 @@ def materialize(
         raise RuntimeError("afdb universe: the members were expanded from other clusters")
     accession_record = source_record(accessions)
     length_bin = " ".join(
-        f"WHEN model_length BETWEEN {low} AND {high} THEN '{low}-{high}'" for low, high in LENGTH_BINS
+        f"WHEN model_length BETWEEN {low} AND {high} THEN '{low}-{high}'"
+        for low, high in length_bins(min_length, max_length)
     )
     with connect(temp_dir or output_dir, memory_limit, threads) as con:
         con.execute(f"CREATE TABLE clusters AS SELECT * FROM read_parquet('{sql_path(clusters_path)}')")
@@ -280,12 +309,12 @@ def materialize(
               n_members, rep_length, avg_length, rep_plddt, avg_plddt, member_tax_id,
               cluster_lca_tax_id
             FROM (SELECT *, model_end - model_start + 1 AS model_length FROM joined WHERE {VALID_MODEL})
-            WHERE model_length BETWEEN {MODEL_LENGTH_MIN} AND {MODEL_LENGTH_MAX}""")
+            WHERE model_length BETWEEN {min_length} AND {max_length}""")
         entries, joined_entries, joined_rows, invalid_rows, out_of_range = con.execute(
             f"""SELECT (SELECT count(DISTINCT entry_id) FROM members ANTI JOIN ambiguous USING (entry_id)),
               count(DISTINCT entry_id), count(*), count(*) FILTER (WHERE NOT {VALID_MODEL}),
               count(*) FILTER (WHERE {VALID_MODEL} AND model_end - model_start + 1
-                               NOT BETWEEN {MODEL_LENGTH_MIN} AND {MODEL_LENGTH_MAX})
+                               NOT BETWEEN {min_length} AND {max_length})
             FROM joined"""
         ).fetchone()
         conflicting = con.execute(
@@ -338,7 +367,7 @@ def materialize(
             con.execute(f"""CREATE TABLE capped AS
                 SELECT * EXCLUDE (cluster_rank)
                 FROM (SELECT *, row_number() OVER (PARTITION BY rep_id
-                        ORDER BY is_representative DESC, {RANK_ORDER}) AS cluster_rank
+                        ORDER BY is_representative DESC, {CAP_ORDER}) AS cluster_rank
                       FROM universe_models)
                 WHERE cluster_rank <= {cap}""")
             selected = "capped"
@@ -394,19 +423,17 @@ def materialize(
             or repeated_ranges
             or con.execute(
                 "SELECT count(*) FROM ranked WHERE global_rank NOT BETWEEN 1 AND ? OR model_length "
-                f"NOT BETWEEN {MODEL_LENGTH_MIN} AND {MODEL_LENGTH_MAX} OR NOT {UNIPROT_MODEL_ID}",
+                f"NOT BETWEEN {min_length} AND {max_length} OR NOT {UNIPROT_MODEL_ID}",
                 [model_count],
             ).fetchone()[0]
         ):
             raise RuntimeError(
                 "production model universe rank/length/duplicate/id-class/cap validation failed"
             )
-        copy_parquet(
-            con,
-            "SELECT * FROM ranked ORDER BY global_rank",
-            universe_path,
-            {UNIVERSE_KEY.decode(): json.dumps(universe, sort_keys=True)},
-        )
+        metadata = {UNIVERSE_KEY.decode(): json.dumps(universe, sort_keys=True)}
+        if cap is not None:
+            metadata[CAP_KEY.decode()] = CAP_DEFINITION
+        copy_parquet(con, "SELECT * FROM ranked ORDER BY global_rank", universe_path, metadata)
         for table, path in (("duplicates", duplicates_path), ("id_class_exclusions", id_class_path)):
             copy_to(
                 con,
@@ -436,18 +463,20 @@ def materialize(
         "model_id_class_exclusions": id_class_path,
     }
     manifest = {
-        "schema_version": "afdb.production-universe.manifest.v5",
+        # v6: cap_order.
+        "schema_version": "afdb.production-universe.manifest.v6",
         "created_at": utc_now(),
         "source_commit": source_commit,
         "sources": {"afdbclusters": members_doc["source"], "accession_ids": accession_record},
         "source_paths_are_provenance_only": True,
         "cluster_filter": gate.filter,
-        "model_length_min": MODEL_LENGTH_MIN,
-        "model_length_max": MODEL_LENGTH_MAX,
+        "model_length_min": min_length,
+        "model_length_max": max_length,
         "ranking_seed": int(RANKING_SEED),
         "ranking_definition": f"SHA256('{RANKING_SEED}\\t' + model_id) ASC, model_id ASC",
         "universe": universe,
         "max_members_per_cluster": cap,
+        "cap_order": CAP_DEFINITION if cap is not None else None,
         "cluster_cap": {
             "uncapped_model_count": uncapped_count,
             "uncapped_universe": uncapped,

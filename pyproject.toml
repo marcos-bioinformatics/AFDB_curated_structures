@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "afdb-curated-structures"
 # The version is afdb.__version__ (src/afdb/__init__.py), its only definition.
 dynamic = ["version"]
-description = "Non-redundant, high-quality AlphaFold DB v6 training structures with metadata and a leakage-audited split"
+description = "Non-redundant, high-quality AlphaFold DB v6 training structures with per-model and per-residue metadata"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE", "NOTICE"]
@@ -15,7 +15,7 @@ authors = [
 ]
 # The test suite passes on Python 3.11 (environment.yml) and 3.12.
 requires-python = ">=3.11,<3.13"
-keywords = ["AlphaFold DB", "protein structure", "dataset", "Foldseek", "train/test split", "deep learning"]
+keywords = ["AlphaFold DB", "protein structure", "dataset", "Foldseek", "deep learning"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Environment :: Console",

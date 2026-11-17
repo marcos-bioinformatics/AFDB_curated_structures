@@ -12,7 +12,7 @@ import pyarrow.parquet as pq
 import pytest
 import yaml
 
-from afdb import batch, cli, download, split
+from afdb import batch, cli, download
 from afdb.batch import complete_batch, finalize_dataset, next_rank_start, prepare_batch, run_batch
 from afdb.config import (
     ConfigurationError,
@@ -23,7 +23,12 @@ from afdb.config import (
     sha256_file,
 )
 from afdb.download import DISK_BYTES_PER_MODEL, DISK_SAFETY_FACTOR, MINIMUM_FREE_DISK_GB, disk_requirement
-from afdb.export import EXCLUSION_SCHEMA, TRAINING_ORDER, TrainingBackboneCompactionError
+from afdb.export import (
+    EXCLUSION_SCHEMA,
+    EXPORT_CONTRACT_SCHEMA_VERSION,
+    TRAINING_ORDER,
+    TrainingBackboneCompactionError,
+)
 from afdb.universe import (
     UNIVERSE,
     UNIVERSE_MANIFEST,
@@ -134,12 +139,12 @@ def _complete_batch(
     batch_id: str,
     rank_start: int,
     records: pd.DataFrame,
-    min_model_plddt: float | None = 70.0,
     *,
     universe: Path,
 ) -> Path:
     """A COMPLETE batch manifest and artifacts, prepared (like afdb batch prepare records it) from
-    the production universe Parquet `universe`."""
+    the production universe Parquet `universe`; its one training shard holds the models in the
+    reverse order of records, not by model_id."""
     root.mkdir(parents=True)
     parent = universe_fingerprint(records.model_id)
     active = universe_fingerprint(records.model_id)
@@ -153,7 +158,7 @@ def _complete_batch(
     shard_dir = root / "final/training_backbone_shards"
     shard_dir.mkdir()
     shard = shard_dir / "backbone-00000.parquet"
-    shard.write_bytes(b"shard")
+    pq.write_table(pa.table({"model_id": records.model_id.tolist()[::-1]}), shard)
     training = root / "final/training_backbone_manifest.json"
     training.write_text(
         json.dumps(
@@ -180,8 +185,8 @@ def _complete_batch(
         "status": "COMPLETE",
         "active_universe": active,
         "excluded_count": 0,
-        "training_model_count": len(records),
-        "min_model_plddt": min_model_plddt,
+        "active_model_count": len(records),
+        "export_contract_schema": EXPORT_CONTRACT_SCHEMA_VERSION,
         "production_universe": stored_universe(universe),
         "production_universe_sha256": sha256_file(universe),
         "permanent_failures": {
@@ -214,6 +219,9 @@ def _records(start: int, count: int) -> pd.DataFrame:
                 "model_start": 1,
                 "model_end": 40,
                 "model_length": 40,
+                "coordinates_version": "6",
+                "rep_id": f"R{i // 2}",
+                "cif_plddt_mean": 65.0 + 5 * i,
             }
             for i in range(start, start + count)
         ]
@@ -230,8 +238,32 @@ def test_finalize_two_batches_global_identity(tmp_path: Path) -> None:
     assert result["batch_count"] == 2
     assert result["active_total"] == 4
     assert result["global_active_universe"] == expected
-    assert result["min_model_plddt"] == 70.0
-    assert [item["min_model_plddt"] for item in result["batches"]] == [70.0, 70.0]
+    # The dataset: the active models with a mean pLDDT of at least 70 (AF-P0-F1 has 65), by batch
+    # and in the order of the shards, with where to read them.
+    assert (result["min_model_plddt"], result["selected_total"]) == (70.0, 3)
+    assert [item["selected_count"] for item in result["batches"]] == [1, 2]
+    selection = tmp_path / result["selected_models"]["path"]
+    assert selection == tmp_path / "dataset_models.parquet"
+    assert result["selected_models"]["sha256"] == sha256_file(selection)
+    assert result["selected_models"]["universe"] == read_universe(selection)
+    rows = pq.read_table(selection).to_pylist()
+    assert [list(row) for row in rows][0] == batch.SELECTION_COLUMNS
+    assert [(row["model_id"], row["batch_id"], row["shard_row"]) for row in rows] == [
+        ("AF-P1-F1", "b1", 0),
+        ("AF-P3-F1", "b2", 0),
+        ("AF-P2-F1", "b2", 1),
+    ]
+    assert rows[0]["shard"] == "b1/final/training_backbone_shards/backbone-00000.parquet"
+    assert (rows[0]["rep_id"], rows[0]["cif_plddt_mean"]) == ("R0", 70.0)
+    # Another threshold only needs finalize again.
+    again = finalize_dataset(
+        [one, two], universe, tmp_path / "strict.json", source_commit="abc", min_model_plddt=77.5
+    )
+    assert again["selected_total"] == 1 and again["selected_models"]["path"] == "strict_models.parquet"
+    with pytest.raises(RuntimeError, match="no active model has a mean pLDDT of at least 99"):
+        finalize_dataset(
+            [one, two], universe, tmp_path / "none.json", source_commit="abc", min_model_plddt=99
+        )
     document = json.loads(universe.read_text())
     # Every path is relative to the directory of the dataset manifest.
     assert result["production_universe_manifest"] == {
@@ -252,25 +284,65 @@ def test_finalize_writes_paths_relative_to_the_manifest_and_survives_a_move(tmp_
     result = finalize_dataset([one], universe, work / "dataset.json", source_commit="abc")
     assert str(tmp_path) not in (work / "dataset.json").read_text()
     assert result["batches"][0]["batch_root"] == "b1"
-    assert result["training_shards"][0]["path"] == "b1/final/training_backbone_shards/backbone-00000.parquet"
+    assert result["shards"][0]["path"] == "b1/final/training_backbone_shards/backbone-00000.parquet"
     assert result["production_universe_manifest"]["path"] == Path(os.path.relpath(universe, work)).as_posix()
-    # The whole tree copied elsewhere: afdb split --dataset-manifest still finds the batch, by its
-    # batch_root.
+    # The whole tree copied elsewhere: the batch_root of the manifest still finds the batch.
     moved = tmp_path / "moved"
     shutil.copytree(site, moved)
-    assert split.dataset_batch_roots(moved / "work/dataset.json") == [(moved / "work/b1").resolve()]
+    document = json.loads((moved / "work/dataset.json").read_text())
+    assert (moved / "work" / document["batches"][0]["batch_root"] / "batch_manifest.json").is_file()
 
 
-@pytest.mark.parametrize("other", [80.0, None])
-def test_finalize_rejects_batches_of_another_training_policy(tmp_path: Path, other) -> None:
+def test_finalize_refuses_batches_exported_by_an_older_version(tmp_path: Path, capsys) -> None:
+    # Their export left out the models under its min_model_plddt: they must be exported again.
     production = _production_universe(tmp_path)
     universe = production / UNIVERSE_MANIFEST
     one = _complete_batch(tmp_path / "b1", "b1", 1, _records(0, 2), universe=production / UNIVERSE)
-    two = _complete_batch(
-        tmp_path / "b2", "b2", 3, _records(2, 2), min_model_plddt=other, universe=production / UNIVERSE
+    document = json.loads(one.read_text())
+    document.pop("export_contract_schema")  # as written by commit a0a7202
+    one.write_text(json.dumps({**document, "min_model_plddt": 70.0}))
+    argv = ["batch", "finalize", "--batch-manifest", str(one), "--production-universe-manifest"]
+    argv += [str(universe), "--output", str(tmp_path / "dataset.json"), "--source-commit", "x"]
+    assert cli.main(argv) == 3
+    assert "exported by an older version (export contract not recorded)" in capsys.readouterr().err
+    with pytest.raises(SystemExit) as caught:
+        cli.main([*argv, "--min-model-plddt", "100"])
+    assert caught.value.code == 2
+    # Its old export completed again (afdb batch complete, or batch run --accept-transient-failures)
+    # stays an old export: the contract decides, not a field of the batch manifest.
+    root = _exported_batch(
+        tmp_path / "old",
+        schema_version="afdb.cif-only-export.contract.v2",
+        min_model_plddt=70.0,
+        low_model_plddt_count=1,
     )
-    with pytest.raises(RuntimeError, match="different min_model_plddt"):
-        finalize_dataset([one, two], universe, tmp_path / "dataset.json", source_commit="abc")
+    path = root / "batch_manifest.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "min_model_plddt": 70.0}))
+    completed = complete_batch(root)
+    assert (completed["export_contract_schema"], completed["min_model_plddt"]) == (
+        "afdb.cif-only-export.contract.v2",
+        70.0,
+    )
+    fake = tmp_path / "universe_manifest.json"
+    fake.write_text(json.dumps({"model_count": 2, "files": {"model_universe": {"sha256": "0" * 64}}}))
+    with pytest.raises(PreflightBlocked, match=r"export contract afdb.cif-only-export.contract.v2\)"):
+        finalize_dataset([path], fake, tmp_path / "x.json", source_commit="x")
+
+
+def test_finalize_refuses_a_model_repeated_in_the_shards(tmp_path: Path) -> None:
+    production = _production_universe(tmp_path)
+    one = _complete_batch(tmp_path / "b1", "b1", 1, _records(0, 2), universe=production / UNIVERSE)
+    shard = tmp_path / "b1/final/training_backbone_shards/backbone-00000.parquet"
+    pq.write_table(pa.table({"model_id": ["AF-P0-F1", "AF-P0-F1"]}), shard)
+    training = tmp_path / "b1/final/training_backbone_manifest.json"
+    manifest = json.loads(training.read_text())
+    manifest["shards"][0]["sha256"] = sha256_file(shard)
+    training.write_text(json.dumps(manifest))
+    document = json.loads(one.read_text())
+    document["hashes"]["training_backbone_manifest"] = sha256_file(training)
+    one.write_text(json.dumps(document))
+    with pytest.raises(IntegrityError, match="a model repeated in the training shards or the metadata"):
+        finalize_dataset([one], production / UNIVERSE_MANIFEST, tmp_path / "x.json", source_commit="x")
 
 
 def test_finalize_rejects_overlap_duplicate_and_bad_hash(tmp_path: Path) -> None:
@@ -479,6 +551,7 @@ def _exported_batch(tmp_path: Path, **contract_changes) -> Path:
     training = {"active_universe": active, "shards": [{"row_count": 2}]}
     (final / "training_backbone_manifest.json").write_text(json.dumps(training))
     contract = {
+        "schema_version": EXPORT_CONTRACT_SCHEMA_VERSION,
         "active_universe": active,
         "parent_universe": prepared["universe"],
         "excluded_model_count": 0,
@@ -495,11 +568,18 @@ def _exported_batch(tmp_path: Path, **contract_changes) -> Path:
 
 
 def test_complete_batch_updates_prepared_manifest(tmp_path: Path) -> None:
-    completed = complete_batch(_exported_batch(tmp_path, min_model_plddt=70.0))
+    root = _exported_batch(tmp_path)
+    # Exported again (afdb batch run --reexport), a batch of an older version loses the fields of
+    # its old export.
+    path = root / "batch_manifest.json"
+    old = {"min_model_plddt": 70.0, "training_model_count": 1}
+    path.write_text(json.dumps({**json.loads(path.read_text()), **old}))
+    completed = complete_batch(root)
     assert completed["status"] == "COMPLETE"
-    assert completed["training_model_count"] == 2
+    assert completed["export_contract_schema"] == EXPORT_CONTRACT_SCHEMA_VERSION
+    assert completed["active_model_count"] == 2
     assert completed["active_universe"] == completed["universe"]
-    assert completed["min_model_plddt"] == 70.0
+    assert not set(old) & set(completed)
     assert completed["permanent_failures"] == {
         "download": 0,
         "parse": 0,
@@ -597,13 +677,7 @@ def _fake_stages(monkeypatch, root: Path, calls: list, *, downloaded: int) -> No
         batch,
         "export_cif_only",
         lambda *args, **kwargs: (
-            calls.append(("export", (*args, kwargs)))
-            or {
-                "model_count": 1,
-                "excluded_model_count": 1,
-                "low_model_plddt_count": 0,
-                "min_model_plddt": kwargs["min_model_plddt"],
-            }
+            calls.append(("export", (*args, kwargs))) or {"model_count": 1, "excluded_model_count": 1}
         ),
     )
     monkeypatch.setattr(
@@ -636,7 +710,7 @@ def test_batch_run_continues_past_permanent_download_failures(tmp_path: Path, mo
         root / "data/parquet/step3c/backbone_shards",
         root / "final",
         # The batch root is passed, not deduced from the metadata path.
-        {"min_model_plddt": 70.0, "batch_root": root},
+        {"batch_root": root},
     )
     assert calls[3][1] == {
         "exclusions_path": root / "final/cif_only_exclusions.parquet",
@@ -644,31 +718,26 @@ def test_batch_run_continues_past_permanent_download_failures(tmp_path: Path, mo
     }
     out = capsys.readouterr().out
     assert "1 downloaded, 1 permanent failures" in out
-    assert "1 training, 1 excluded (0 with mean pLDDT < 70)" in out
+    assert "1 active, 1 excluded" in out
     manifest = root / "batch_manifest.json"
     manifest.write_text(manifest.read_text().replace('"PREPARED"', '"COMPLETE"'))
     assert run_batch(root) == 0
     assert len(calls) == 5
 
 
-def test_batch_export_takes_min_model_plddt_from_its_config(tmp_path: Path, monkeypatch) -> None:
+def test_batch_export_ignores_the_threshold_of_an_older_config(tmp_path: Path, monkeypatch) -> None:
+    # The export keeps every PARSED_OK model; afdb batch finalize selects by pLDDT.
     root = _prepared_batch(tmp_path)
     config = root / "config/cif_only_export.yaml"
     document = yaml.safe_load(config.read_text())
-    assert document["min_model_plddt"] == 70.0
-    manifest = json.loads((root / "batch_manifest.json").read_text())
+    assert "min_model_plddt" not in document
     calls = []
     _fake_stages(monkeypatch, root, calls, downloaded=1)
     config.write_text(yaml.safe_dump({**document, "min_model_plddt": 80}))
-    assert batch._export(root, manifest) == "1 training, 1 excluded (0 with mean pLDDT < 80)"
-    assert calls[-1][1][-1] == {"min_model_plddt": 80.0, "batch_root": root}
-    # A config written before the policy gets the default.
-    config.write_text(yaml.safe_dump({k: v for k, v in document.items() if k != "min_model_plddt"}))
-    batch._export(root, manifest)
-    assert calls[-1][1][-1] == {"min_model_plddt": 70.0, "batch_root": root}
-    config.write_text(yaml.safe_dump({**document, "min_model_plddt": 100}))
-    with pytest.raises(ConfigurationError, match="min_model_plddt"):
-        batch._export(root, manifest)
+    assert (
+        batch._export(root, json.loads((root / "batch_manifest.json").read_text())) == "1 active, 1 excluded"
+    )
+    assert calls[-1][1][-1] == {"batch_root": root}
 
 
 @pytest.mark.parametrize(("downloaded", "continue_flag"), [(0, "true"), (1, "false")])
@@ -800,7 +869,8 @@ def test_config_writers_hold_no_obsolete_keys_and_match_the_template(tmp_path: P
         template["training_export"]["training_models_per_backbone_shard"]
         == export_config["training_models_per_backbone_shard"]
     )
-    assert template["training_export"]["min_model_plddt"] == export_config["min_model_plddt"]
+    assert "min_model_plddt" not in export_config
+    assert template["dataset"]["min_model_plddt"] == batch.DEFAULT_MIN_MODEL_PLDDT
 
 
 def test_disk_requirement_is_proportional_to_the_batch(tmp_path: Path, monkeypatch) -> None:

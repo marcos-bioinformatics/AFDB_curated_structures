@@ -8,13 +8,17 @@ import logging
 import math
 import os
 import random
+import re
 import resource
 import shutil
 import statistics
 import time
+import zlib
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urljoin, urlparse
@@ -32,7 +36,7 @@ from .config import (
     sha256_file,
     temp_path,
 )
-from .state import DownloadState, ProcessLock, assert_run_lock, transaction
+from .state import IMPORTED, DownloadState, ProcessLock, assert_run_lock, coordinates_version, transaction
 from .universe import assert_same_universe, read_universe, universe_fingerprint, write_parquet_with_universe
 
 # Step 3 CIF download: raw CIFs only, direct version-pinned URL first and the exact
@@ -88,7 +92,7 @@ DEFINITIVE_FAILURE_REASONS = frozenset(
 )
 # The error_type of a failed direct or fallback download; its error_message holds the reason.
 DOWNLOAD_ERROR_TYPES = ("DIRECT_FAILURE", "API_FALLBACK_FAILED")
-# The CIF files sit in sha256(model_id)[:2] subdirectories; the parse and the split read that layout.
+# The CIF files sit in sha256(model_id)[:2] subdirectories; the parse reads that layout.
 SHARD_CHARACTERS = 2
 # Attempts of an API lookup for errors other than HTTP 429 (5xx, 408, 425, transport errors).
 API_MAX_ATTEMPTS = 5
@@ -185,12 +189,12 @@ def disk_gate_failure(free_bytes: int, disk: dict[str, Any]) -> str | None:
 
 
 def storage_shard_characters(config: dict[str, Any]) -> int:
-    """storage.shard_characters, which must be SHARD_CHARACTERS: the parse and the split read the
-    CIF files from 2-character shard directories."""
+    """storage.shard_characters, which must be SHARD_CHARACTERS: the parse reads the CIF files
+    from 2-character shard directories."""
     value = nested(config, "storage.shard_characters")
     if type(value) is not int or value != SHARD_CHARACTERS:
         raise ConfigurationError(
-            f"storage.shard_characters must be {SHARD_CHARACTERS} (the parse and the split read the CIF "
+            f"storage.shard_characters must be {SHARD_CHARACTERS} (the parse reads the CIF "
             f"files from {SHARD_CHARACTERS}-character shard directories): {value!r}"
         )
     return value
@@ -1275,3 +1279,171 @@ def download_all(
     atomic_write_json(report_path, report)
     print(json.dumps(report, indent=2))
     return 2 if status == "FAIL_SYSTEMIC" else 0
+
+
+# Import: CIF files downloaded in bulk outside the pipeline (AlphaFold DB FTP archives, the Google
+# Cloud bucket of v4 models), checked like a download, stored where the download stores them and
+# recorded in its state, so that the download keeps them and fetches only the rest.
+V4_BUCKET = "gs://public-datasets-deepmind-alphafold-v4"
+IMPORT_REPORT = "reports/step3b_import_report.tsv"
+IMPORT_NAME = re.compile(r"(?P<model_id>.+)-model_v(?P<version>[1-9][0-9]*)\.cif(?:\.gz)?")
+# The PAE of v4 coordinates must be the v4 one too: afdb batch pae never downloads the v6 PAE for them.
+V4_PAE_NAME = re.compile(r"(?P<model_id>.+)-predicted_aligned_error_v4\.json(?:\.gz)?")
+
+
+def batch_files(root: Path, config: dict[str, Any]) -> pd.DataFrame:
+    """Every model of the batch: its file name, EBI URL, storage path (relative to root), object
+    in the Google Cloud bucket of v4 models and download state (PENDING before any run)."""
+    frame = pd.read_parquet(root / config["inputs"]["model_level"], columns=["model_id", "model_version"])
+    frame = frame.astype(str)
+    storage, shard = root / config["storage"]["root"], storage_shard_characters(config)
+    pairs = list(zip(frame.model_id, frame.model_version, strict=True))
+    frame["file_name"] = [raw_path(storage, *pair, shard).name for pair in pairs]
+    frame["ebi_url"] = [direct_version_pinned_url(*pair) for pair in pairs]
+    frame["destination"] = [raw_path(storage, *pair, shard).relative_to(root).as_posix() for pair in pairs]
+    frame["v4_bucket_object"] = V4_BUCKET + "/" + frame.model_id + "-model_v4.cif"
+    states = {}
+    if (root / config["full_state"]).is_file():
+        with DownloadState(root / config["full_state"], readonly=True) as state:
+            states = dict(state.con.execute("SELECT model_id, state FROM downloads"))
+    frame["download_state"] = frame.model_id.map(states).fillna("PENDING")
+    return frame
+
+
+def store_local_cif(source: Path, final: Path, minimum_bytes: int, record: Callable[..., None]) -> None:
+    """Copy a CIF file, plain or gzip-compressed, uncompressed to final if it passes the light
+    check of a download (ValueError with its reason). record gets the state fields of the file
+    before it takes its place: an interruption leaves a recorded file missing, which the download
+    fetches again, never an unrecorded one, which the parse would take for the model's own."""
+    part = Path(str(final) + ".part")
+    final.parent.mkdir(parents=True, exist_ok=True)
+    digest, checker = hashlib.sha256(), LightCifChecker(minimum_bytes)
+    try:
+        with (
+            (gzip.open if source.name.endswith(".gz") else open)(source, "rb") as handle,
+            part.open("wb") as out,
+        ):
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                out.write(chunk)
+                digest.update(chunk)
+                checker.feed(chunk)
+            out.flush()
+            os.fsync(out.fileno())
+        checker.finish(None)
+        record(bytes_stored=part.stat().st_size, sha256=digest.hexdigest(), local_path=str(final))
+        os.replace(part, final)
+    finally:
+        part.unlink(missing_ok=True)
+
+
+def import_v4_pae(root: Path, row: dict[str, Any], source: Path, length: int) -> str:
+    """Store the v4 PAE file of a model whose stored coordinates were imported from a v4 file, for
+    afdb batch pae, once it is a PAE matrix of the model's length; the result for the import report."""
+    from .pae import STORAGE, pae_path
+    from .pae.download import PaeInvalid, store
+
+    final = pae_path(root / STORAGE, row["model_id"], 4)
+    stored = row["state"] in DOWNLOADED_STATES
+    if not stored or coordinates_version(row["resolution_mode"], row["model_version"]) != "4":
+        return "PAE_COORDINATES_NOT_V4"
+    if final.is_file():
+        return "PAE_ALREADY_IMPORTED"
+    try:
+        with (gzip.open if source.name.endswith(".gz") else open)(source, "rb") as handle:
+            store(handle.read(), final, length)
+    except PaeInvalid as exc:
+        return f"PAE_INVALID:{exc}"
+    except (OSError, EOFError, zlib.error) as exc:
+        return f"UNREADABLE:{type(exc).__name__}"
+    return "PAE_IMPORTED"
+
+
+def import_files(
+    root: Path, config: dict[str, Any], process_lock: ProcessLock, source: Path, *, allow_v4: bool = False
+) -> dict[str, Any]:
+    """Import the CIF files under source (recursively) named <model_id>-model_v<N>.cif[.gz]. The
+    file of a batch model whose N is the model's version (or 4 with allow_v4; the model's own
+    version first) is stored like a download and recorded DOWNLOADED_UNPARSED with resolution_mode
+    IMPORTED_V<N>; a downloaded model is never replaced. With allow_v4, the v4 PAE files
+    (<model_id>-predicted_aligned_error_v4.json[.gz]) of the models with v4 coordinates are stored
+    too (import_v4_pae). IMPORT_REPORT gets a line per file, IMPORTED or why it was skipped, but
+    for files of other models, only counted (NOT_IN_BATCH)."""
+    assert_run_lock(process_lock, root)
+    models = pd.read_parquet(root / config["inputs"]["model_level"])
+    versions = dict(zip(models.model_id.astype(str), models.model_version.astype(str), strict=True))
+    storage, shard = root / config["storage"]["root"], storage_shard_characters(config)
+    minimum = int(config["direct_download"]["minimum_response_bytes"])
+    sync_state(root / config["full_state"], models)
+    found, pae_files = [], {}
+    for path in source.rglob("*"):
+        if path.is_file() and path.name.endswith((".cif", ".cif.gz")):
+            match = IMPORT_NAME.fullmatch(path.name)
+            model_id, version = match.group("model_id", "version") if match else (None, None)
+            found.append((model_id or "", version != versions.get(model_id), str(path), model_id, version))
+        elif allow_v4 and (match := V4_PAE_NAME.fullmatch(path.name)) and match["model_id"] in versions:
+            pae_files[match["model_id"]] = min(path, pae_files.get(match["model_id"], path))
+    imported: dict[str, int] = defaultdict(int)
+    skipped: dict[str, int] = defaultdict(int)
+    (root / IMPORT_REPORT).parent.mkdir(parents=True, exist_ok=True)
+    started = utc_now()
+    with (
+        DownloadState(root / config["full_state"]) as state,
+        (root / IMPORT_REPORT).open("a", encoding="utf-8") as report,
+    ):
+        if not report.tell():
+            report.write("imported_at_utc\tsource_file\tmodel_id\tfile_version\tresult\n")
+        for *_, path, model_id, version in sorted(found):
+            if model_id is not None and model_id not in versions:
+                skipped["NOT_IN_BATCH"] += 1
+                continue
+            if model_id is None:
+                result = "NAME_NOT_RECOGNISED"
+            elif version != versions[model_id] and not (version == "4" and allow_v4):
+                result = "V4_NOT_ALLOWED" if version == "4" else "VERSION_NOT_ACCEPTED"
+            elif state.get(model_id)["state"] in DOWNLOADED_STATES:
+                result = "ALREADY_DOWNLOADED"
+            else:
+                final = raw_path(storage, model_id, versions[model_id], shard)
+                previous = {key: value for key, value in state.get(model_id).items() if key != "model_id"}
+                record = partial(
+                    state.update,
+                    model_id,
+                    state="DOWNLOADED_UNPARSED",
+                    resolution_mode=f"{IMPORTED}{version}",
+                    completed_at=utc_now(),
+                    error_type=None,
+                    error_message=None,
+                )
+                try:
+                    store_local_cif(Path(path), final, minimum, record)
+                except ValueError as exc:
+                    result = f"CONTENT_INVALID:{exc}"
+                except (OSError, EOFError, zlib.error) as exc:
+                    # Also when the file could not take its place after the record: not imported.
+                    state.update(model_id, **previous)
+                    result = f"UNREADABLE:{type(exc).__name__}"
+                else:
+                    result = "IMPORTED"
+            if result == "IMPORTED":
+                imported[version] += 1
+            else:
+                skipped[result] += 1
+            report.write(f"{started}\t{path}\t{model_id or ''}\t{version or ''}\t{result}\n")
+        lengths = dict(zip(models.model_id.astype(str), models.model_length.astype(int), strict=True))
+        pae_imported = 0
+        for model_id, path in sorted(pae_files.items()):
+            result = import_v4_pae(root, state.get(model_id), path, lengths[model_id])
+            pae_imported += result == "PAE_IMPORTED"
+            if result != "PAE_IMPORTED":
+                skipped[result] += 1
+            report.write(f"{started}\t{path}\t{model_id}\t4\t{result}\n")
+        counts = state.counts()
+    return {
+        "source": str(source),
+        "cif_files": len(found),
+        "imported_by_version": dict(sorted(imported.items())),
+        "v4_pae_imported": pae_imported,
+        "skipped_by_reason": dict(sorted(skipped.items())),
+        "report": IMPORT_REPORT,
+        "download_state_counts": counts,
+    }

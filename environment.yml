@@ -1,6 +1,6 @@
 # Conda environment for afdb-curated-structures (Linux x86-64): Python 3.11, the Python
 # dependencies of pyproject.toml at the exact versions the test suite was validated with, and the
-# external executables of the pipeline, pinned too. Create it, then install the package into it:
+# external executable of the pipeline (mkdssp), pinned too. Create it, then install the package into it:
 #   conda env create -f environment.yml
 #   conda activate afdb
 #   pip install -e .
@@ -14,7 +14,6 @@
 name: afdb
 channels:
   - conda-forge
-  - bioconda
   - nodefaults
 dependencies:
   - python=3.11
@@ -34,9 +33,6 @@ dependencies:
   # 500 MB compound dictionary that makes each run slow: the parse runs it with the small subset
   # it also ships (dssp.small_compound_dictionary, docs/OPERATIONS.md).
   - dssp==4.5.8
-  # MMseqs2 and Foldseek: the sequence and structure leakage audit of afdb split.
-  - mmseqs2==18.8cc5c
-  - foldseek==10.941cd33
   # The [dev] extra: test suite and formatter/linter.
   - pytest==9.1.1
   - ruff==0.17.3

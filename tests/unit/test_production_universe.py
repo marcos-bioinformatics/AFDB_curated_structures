@@ -12,12 +12,15 @@ import pytest
 from afdb import cli
 from afdb.batch import prepare_batch
 from afdb.clusters import CLUSTERS, SUMMARY_FILE, ClusterGate, select_clusters
-from afdb.config import sha256_file
+from afdb.config import PreflightBlocked, sha256_file
 from afdb.members import AMBIGUOUS, MEMBER_SUMMARY, MEMBERS, MEMBERSHIP_FILE, expand_members
 from afdb.universe import (
+    CAP_DEFINITION,
+    CAP_KEY,
     MODEL_ID_CLASS_EXCLUSIONS,
     SAME_RANGE_DUPLICATES,
     UNIVERSE,
+    UNIVERSE_KEY,
     UNIVERSE_MANIFEST,
     materialize,
     read_universe,
@@ -594,6 +597,10 @@ def rank_key(model_id: str) -> tuple[str, str]:
     return hashlib.sha256(f"20260809\t{model_id}".encode()).hexdigest(), model_id
 
 
+def cap_key(model_id: str) -> tuple[str, str]:
+    return hashlib.sha256(f"20260809\tcap\t{model_id}".encode()).hexdigest(), model_id
+
+
 def manifest_of(output: Path, cap=None) -> dict:
     return json.loads((output / universe_files("avgplddt_gt85", cap)[1]).read_text())
 
@@ -768,19 +775,22 @@ CAP_ACCESSIONS = (
 )
 
 
-@pytest.mark.parametrize("cap", [1, 3])
-def test_cluster_cap_keeps_the_representative_then_the_rank_order(tmp_path: Path, cap: int) -> None:
+@pytest.mark.parametrize("cap", [1, 5])
+def test_cluster_cap_keeps_the_representative_then_an_order_of_its_own(tmp_path: Path, cap: int) -> None:
     output = build(
         tmp_path, caps=(None, cap), summary=CAP_SUMMARY, membership=CAP_MEMBERSHIP, accessions=CAP_ACCESSIONS
     )
     full = {row["model_id"]: row for row in read(output / UNIVERSE)}
     capped = read(output / universe_files("avgplddt_gt85", cap)[0])
-    representative = sorted(["AF-T1-F1", "AF-T1-F2"], key=rank_key)
-    others = sorted([f"AF-M{index}-F1" for index in range(1, 6)], key=rank_key)
+    representative = sorted(["AF-T1-F1", "AF-T1-F2"], key=cap_key)
+    others = sorted([f"AF-M{index}-F1" for index in range(1, 6)], key=cap_key)
     assert rank_key(others[0]) < rank_key(representative[0])  # the representative is not first by rank
     expected = (representative + others)[:cap] + sorted(
-        [f"AF-N{index}-F1" for index in range(1, 4)], key=rank_key
+        [f"AF-N{index}-F1" for index in range(1, 4)], key=cap_key
     )[:cap]
+    # The cap does not keep the models of the first ranks: AF-M3-F1 ranks before AF-M2-F1.
+    assert rank_key("AF-M3-F1") < rank_key("AF-M2-F1")
+    assert ("AF-M2-F1" in expected, "AF-M3-F1" in expected) == ((True, False) if cap == 5 else (False, False))
     # Contiguous ranks in hash order; every other value as in the full universe.
     assert [row["model_id"] for row in capped] == sorted(expected, key=rank_key)
     assert [row["global_rank"] for row in capped] == list(range(1, len(expected) + 1))
@@ -797,6 +807,53 @@ def test_cluster_cap_keeps_the_representative_then_the_rank_order(tmp_path: Path
     assert manifest["cluster_cap"]["models_dropped_by_cap"] == 10 - len(expected)
     assert uncapped["max_members_per_cluster"] is None
     assert manifest["files"]["model_universe"]["name"].endswith(f"_k{cap}.parquet")
+    # The cap order is recorded in the manifest and the Parquet of a capped universe only.
+    assert (manifest["cap_order"], uncapped["cap_order"]) == (CAP_DEFINITION, None)
+    path = output / universe_files("avgplddt_gt85", cap)[0]
+    assert pq.read_schema(path).metadata[CAP_KEY] == CAP_DEFINITION.encode()
+    assert CAP_KEY not in pq.read_schema(output / UNIVERSE).metadata
+    # afdb batch prepare takes it, and refuses a universe capped by an older version, which left
+    # models out without recording the cap order (it kept those of the first global ranks).
+    prepare_batch(path, "b000", 1, 2, tmp_path / "work")
+    table = pq.read_table(path)
+    old = tmp_path / "old_capped.parquet"
+    pq.write_table(table.replace_schema_metadata({UNIVERSE_KEY: table.schema.metadata[UNIVERSE_KEY]}), old)
+    with pytest.raises(PreflightBlocked, match="capped by an older version"):
+        prepare_batch(old, "b001", 1, 2, tmp_path / "work")
+
+
+def test_other_lengths_change_the_models_the_bins_and_the_names(tmp_path: Path) -> None:
+    output = build(tmp_path)
+    lengths = {"min_length": 41, "max_length": 1201}
+    for bad in ({"min_length": 0}, {"min_length": 50, "max_length": 49}, {"max_length": 1200.0}):
+        with pytest.raises(ValueError, match="lengths"):
+            materialize(output, tmp_path / "out_release/accession_ids.csv", source_commit="test", **bad)
+    materialize(
+        output,
+        tmp_path / "out_release/accession_ids.csv",
+        source_commit="test",
+        memory_limit="256MB",
+        threads=1,
+        **lengths,
+    )
+    assert universe_files("avgplddt_gt85", min_length=40, max_length=1200)[0] == UNIVERSE
+    name, manifest_name = universe_files("avgplddt_gt85", 2, **lengths)[:2]
+    assert (name, manifest_name) == (
+        "afdb_production_model_universe_avgplddt_gt85_len41-1201_k2.parquet",
+        "production_universe_manifest_len41-1201_k2.json",
+    )
+    name, manifest_name = universe_files("avgplddt_gt85", **lengths)[:2]
+    # AF-A-F1 (40 residues) is out, AF-A-F3 (1,201) in; the bins end at the maximum length.
+    assert {row["model_id"]: row["length_bin"] for row in read(output / name)} == {
+        "AF-A-F2": "800-1201",
+        "AF-A-F3": "800-1201",
+        "AF-D-F4": "50-99",
+        "AF-R1-F1": "100-199",
+    }
+    manifest = json.loads((output / manifest_name).read_text())
+    assert (manifest["model_length_min"], manifest["model_length_max"]) == (41, 1201)
+    # The two rows of AF-A-F1 and AF-R4-F1 (39 residues).
+    assert manifest["accession_join"]["out_of_length_range_rows"] == 3
 
 
 def test_cluster_cap_is_checked(tmp_path: Path) -> None:

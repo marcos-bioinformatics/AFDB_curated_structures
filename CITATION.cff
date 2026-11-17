@@ -7,8 +7,7 @@ title: afdb-curated-structures
 abstract: >-
   A reproducible pipeline that builds a non-redundant, high-quality training-structure dataset
   from AlphaFold DB v6: it selects models from the AlphaFold DB Foldseek clusters, downloads and
-  parses their mmCIF files with per-model and per-residue metadata, and assigns a
-  train/val/test split by cluster with a sequence and structure leakage audit.
+  parses their mmCIF files with per-model and per-residue metadata, and lets the user filter them.
 authors:
   - alias: marcos-bioinformatics
 version: 0.2.0
@@ -19,7 +18,6 @@ keywords:
   - protein structure
   - dataset
   - Foldseek
-  - train/test split
   - deep learning
 references:
   - type: article

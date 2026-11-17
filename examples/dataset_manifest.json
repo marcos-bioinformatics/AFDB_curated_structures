@@ -7,10 +7,13 @@
       "active_universe": {
         "model_count": 200,
         "schema_version": "afdb.universe.v1",
-        "sha256": "f0353b588cbbfc0565bbf0efcdcae46e90348228a8260b46fb80effaf734da98"
+        "sha256": "b9ab3faf17c16b85570c671812e893e03d387e28631f03b07d8584e11bcff240"
       },
       "batch_id": "b000",
       "batch_root": "b000",
+      "coordinates_versions": {
+        "6": 200
+      },
       "download_failures": {
         "definitive": 0,
         "reasons": {
@@ -22,16 +25,19 @@
       "excluded_count": 0,
       "global_rank_end": 200,
       "global_rank_start": 1,
-      "min_model_plddt": 70.0,
+      "selected_count": 200,
       "universe": {
         "model_count": 200,
         "schema_version": "afdb.universe.v1",
-        "sha256": "f0353b588cbbfc0565bbf0efcdcae46e90348228a8260b46fb80effaf734da98"
+        "sha256": "b9ab3faf17c16b85570c671812e893e03d387e28631f03b07d8584e11bcff240"
       }
     }
   ],
   "batches_with_accepted_transient_failures": [],
-  "dataset_schema_version": "afdb.production-dataset.manifest.v1",
+  "coordinates_versions": {
+    "6": 200
+  },
+  "dataset_schema_version": "afdb.production-dataset.manifest.v2",
   "download_failures": {
     "definitive": 0,
     "transient_accepted": 0
@@ -40,31 +46,41 @@
   "global_active_universe": {
     "model_count": 200,
     "schema_version": "afdb.universe.v1",
-    "sha256": "f0353b588cbbfc0565bbf0efcdcae46e90348228a8260b46fb80effaf734da98"
+    "sha256": "b9ab3faf17c16b85570c671812e893e03d387e28631f03b07d8584e11bcff240"
   },
   "min_model_plddt": 70.0,
   "paths_relative_to": "the directory of this manifest",
   "production_universe_manifest": {
-    "model_count": 7361656,
-    "model_universe_sha256": "466c76a983442ad0166259d620ae4d7c3e333efde70e38bf310650c251496dde",
-    "path": "../universe_official/production_universe_manifest.json",
-    "sha256": "188eeb805777dbd67caaa49552986639b1731d7b4f204d91ad59810e30f1298c",
+    "model_count": 203138,
+    "model_universe_sha256": "fc3e2da4d24c049214e6316c87c43fd07735e707518b1c544ab5affdc0189770",
+    "path": "../universe/production_universe_manifest_k1.json",
+    "sha256": "f0eb37a96f9b3ff828a0b4977663f79cbd6f002e1a0ed67f977ba1ecec63252d",
     "universe": {
-      "model_count": 7361656,
+      "model_count": 203138,
       "schema_version": "afdb.universe.v1",
-      "sha256": "a9dd7fdcb100b5d15efc3d98d15f21f346f5b2af127153c62e4c6c6660b96d09"
+      "sha256": "190a9c15ee549343678bd7c0f27d47281de77c33af76835b37bc8c173b335024"
     }
   },
   "requested_total": 200,
-  "source_commit": "v0.2.0",
-  "training_shard_count": 1,
-  "training_shards": [
+  "selected_models": {
+    "path": "dataset_manifest_models.parquet",
+    "sha256": "22d823496991f1adce668954b68c6b3603fc2f165b437e722792807e1b6f8fcf",
+    "universe": {
+      "model_count": 200,
+      "schema_version": "afdb.universe.v1",
+      "sha256": "b9ab3faf17c16b85570c671812e893e03d387e28631f03b07d8584e11bcff240"
+    }
+  },
+  "selected_total": 200,
+  "shard_count": 1,
+  "shards": [
     {
       "batch_id": "b000",
-      "file_size_bytes": 3520560,
+      "file_size_bytes": 1908500,
       "path": "b000/final/training_backbone_shards/backbone-00000.parquet",
       "row_count": 200,
-      "sha256": "74f4d8c5ed0a5fdf0cf7b8ece59ac0907efd6b04aeeb4ebb676c08fc7b094fca"
+      "sha256": "83652eca8baf197ac4e1c8c914253b8164e205579cd1303192d720d6b4d521c8"
     }
-  ]
+  ],
+  "source_commit": "9a2fe2c"
 }

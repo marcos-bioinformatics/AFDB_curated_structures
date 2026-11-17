@@ -54,7 +54,8 @@ def test_batch_pae_dry_run_writes_nothing_and_reports_the_plan(
     assert capsys.readouterr().out.splitlines() == [
         "batch b000 PAE: dry run, nothing written and no network",
         "  eligible  1/2 models eligible, excluded {'NOT_STRICT_MONOMER': 1}",
-        "  download  1 PAE files to download, 0 already validated (concurrency 2)",
+        "  download  1 PAE files to download, 0 already validated, 0 imported with their coordinates "
+        "(concurrency 2)",
         "  parse     1 models",
         "  approval  missing: the real run needs --yes",
     ]
@@ -106,6 +107,7 @@ def test_batch_pae_runs_offline_is_a_noop_when_complete_and_resumes(
         "excluded_models": 1,
         "exclusion_counts_by_reason": {"NOT_STRICT_MONOMER": 1},
         "pae_models": 1,
+        "pae_models_by_version": {"4": 1},
         "download_failed": 0,
         "download_failure_counts_by_reason": {},
     }

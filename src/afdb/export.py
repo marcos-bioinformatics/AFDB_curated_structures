@@ -15,6 +15,7 @@ import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from .config import sha256_file, write_json
+from .state import coordinates_version
 from .universe import (
     MODEL_RECORD_FIELDS,
     RANKING_SEED,
@@ -26,14 +27,10 @@ from .universe import (
 )
 from .versions import BACKBONE_SCHEMA_VERSION
 
-# v2: min_model_plddt and low_model_plddt_count.
-EXPORT_CONTRACT_SCHEMA_VERSION = "afdb.cif-only-export.contract.v2"
+# v3: every PARSED_OK model is active; the per-model pLDDT threshold is applied by afdb batch
+# finalize (v2 recorded the min_model_plddt of the export).
+EXPORT_CONTRACT_SCHEMA_VERSION = "afdb.cif-only-export.contract.v3"
 EXPORT_POLICY = "parsed_ok_only"
-# Training policy: a PARSED_OK model whose mean pLDDT (cif_plddt_mean) is below the threshold is
-# excluded from training (stage training_policy, reason LOW_MODEL_PLDDT); its metrics stay in the
-# Step 3 model metadata.
-DEFAULT_MIN_MODEL_PLDDT = 70.0
-LOW_MODEL_PLDDT = "LOW_MODEL_PLDDT"
 MANIFEST_SCHEMA_VERSION = "afdb.training-backbone.manifest.v1"
 DEFAULT_TRAINING_MODELS_PER_SHARD = 5_000
 # Training shards follow the deterministic shuffle of the production universe.
@@ -46,6 +43,7 @@ COMPACT_COLUMNS = [
     "model_id",
     "accession",
     "model_version",
+    "coordinates_version",
     "model_start",
     "model_end",
     "model_length",
@@ -289,12 +287,6 @@ def _state_paths(
     return paths[0], paths[1]
 
 
-def check_min_model_plddt(value: Any) -> float:
-    if type(value) not in (int, float) or not 0.0 <= value < 100.0:
-        raise ValueError(f"min_model_plddt must be a number in [0, 100): {value!r}")
-    return float(value)
-
-
 def _state_reasons(states: pd.DataFrame, context: str, prefix: str) -> pd.DataFrame:
     """model_id and the state, error type and error message of a download or parse state table,
     named <prefix>_state, <prefix>_error_type and <prefix>_error_message; no rows without a state."""
@@ -305,17 +297,14 @@ def _state_reasons(states: pd.DataFrame, context: str, prefix: str) -> pd.DataFr
     return states.loc[:, ["model_id", *names]].rename(columns=names)
 
 
-def _build_exclusions(
-    full: pd.DataFrame,
-    downloads: pd.DataFrame,
-    parses: pd.DataFrame,
-    low_plddt: frozenset[str] = frozenset(),
-) -> pd.DataFrame:
+def _build_exclusions(full: pd.DataFrame, downloads: pd.DataFrame, parses: pd.DataFrame) -> pd.DataFrame:
+    """Every model that is not PARSED_OK, with its stage (download or parse) and reason: a
+    PARSED_WITH_WARNINGS model's reason is its parse reason codes (more than one chain, chain
+    breaks, a length that does not match the universe...)."""
     download = _state_reasons(downloads, "download state", "download")
     parse = _state_reasons(parses, "parse state", "cif_parse")
-    low = full.model_id.astype(str).isin(low_plddt)
     base = full.loc[
-        ~full.cif_parse_status.eq("PARSED_OK") | low,
+        ~full.cif_parse_status.eq("PARSED_OK"),
         list(MODEL_RECORD_FIELDS) + ["cif_download_state", "cif_parse_status", "cif_parse_reason_codes"],
     ].copy()
     base = base.rename(columns={"cif_download_state": "download_state"})
@@ -331,7 +320,6 @@ def _build_exclusions(
         "FILE_MISSING"
     )
     parse_failure = ~download_failure & base.cif_parse_status.eq("PARSE_FAILED")
-    warning = ~download_failure & base.cif_parse_status.eq("PARSED_WITH_WARNINGS")
     base.loc[download_failure, "exclusion_stage"] = "download"
     # A failure takes the error type its state recorded; without one, the parse reason codes.
     for failure, error_type in (
@@ -341,12 +329,6 @@ def _build_exclusions(
         base.loc[failure, "exclusion_reason"] = base.loc[failure, error_type].combine_first(
             base.loc[failure, "cif_parse_reason_codes"]
         )
-    base.loc[warning, "exclusion_stage"] = "training_policy"
-    base.loc[warning, "exclusion_reason"] = base.loc[warning, "cif_parse_reason_codes"]
-    # PARSED_OK models under min_model_plddt: the training policy is their only exclusion reason.
-    low = base.model_id.astype(str).isin(low_plddt)
-    base.loc[low, "exclusion_stage"] = "training_policy"
-    base.loc[low, "exclusion_reason"] = LOW_MODEL_PLDDT
     return base.loc[:, EXCLUSION_SCHEMA.names].sort_values("model_id").reset_index(drop=True)
 
 
@@ -371,14 +353,13 @@ def export_cif_only(
     *,
     download_state_path: Path | None = None,
     parse_state_path: Path | None = None,
-    min_model_plddt: float = DEFAULT_MIN_MODEL_PLDDT,
     batch_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Active (training) metadata and exclusions of the requested models.
+    """Active metadata and exclusions of the requested models.
 
-    Active: PARSED_OK with cif_plddt_mean >= min_model_plddt (docs/COLUMNS.md describes the
-    columns of their metadata). Every other model is an exclusion
-    with its stage (download, parse or training_policy) and reason. The download and parse
+    Active: every PARSED_OK model, whatever its pLDDT (afdb batch finalize selects the models of
+    a dataset by cif_plddt_mean; docs/COLUMNS.md describes the columns of their metadata). Every
+    other model is an exclusion with its stage (download or parse) and reason. The download and parse
     states (the exact failure reasons) are download_state_path and parse_state_path, by default
     those of batch_root; a state named either way must exist.
 
@@ -387,7 +368,6 @@ def export_cif_only(
     CIF paths relative to batch_root (by default the parent of output_dir), and the gzip files
     carry no name or time.
     """
-    min_model_plddt = check_min_model_plddt(min_model_plddt)
     selection = pd.read_parquet(selection_path)
     missing = [column for column in MODEL_RECORD_FIELDS if column not in selection]
     if missing:
@@ -413,15 +393,12 @@ def export_cif_only(
             "PARSED_OK models without plddt_mean: "
             f"{sorted(parsed_ok.model_id[parsed_ok.cif_plddt_mean.isna()].astype(str))[:20]}"
         )
-    low_plddt = frozenset(parsed_ok.model_id[parsed_ok.cif_plddt_mean < min_model_plddt].astype(str))
     # The run provenance goes to its own table (provenance_table), not to the published metadata.
     provenance = provenance_table(full_requested, batch_root if batch_root is not None else output_dir.parent)
     left_out = [
         f"cif_{name}" for name in (*PROVENANCE_COLUMNS, *LEGACY_PROVENANCE_COLUMNS, *PARSE_FAILURE_COLUMNS)
     ]
-    active = parsed_ok.loc[~parsed_ok.model_id.astype(str).isin(low_plddt)].drop(
-        columns=[column for column in left_out if column in parsed_ok]
-    )
+    active = parsed_ok.drop(columns=[column for column in left_out if column in parsed_ok])
     active["final_status"] = "COMPLETE"
     active["warnings"] = ""
     active = active.sort_values("model_id").reset_index(drop=True)
@@ -443,7 +420,23 @@ def export_cif_only(
     download_path, parse_path = _state_paths(batch_root, download_state_path, parse_state_path)
     downloads = _read_optional_state(download_path, "downloads")
     parses = _read_optional_state(parse_path, "parses")
-    exclusions = _typed_exclusions(_build_exclusions(full_requested, downloads, parses, low_plddt))
+    # The AlphaFold DB version of the parsed coordinates (afdb.state.coordinates_version). The
+    # global pLDDT of a v4 file is the per-atom mean: for another version, the per-residue mean,
+    # rounded as in v6.
+    modes = (
+        dict(zip(downloads.model_id, downloads.resolution_mode, strict=True))
+        if "resolution_mode" in downloads
+        else {}
+    )
+    versions = [
+        coordinates_version(modes.get(model_id), version)
+        for model_id, version in zip(active.model_id, active.model_version, strict=True)
+    ]
+    active.insert(active.columns.get_loc("model_version") + 1, "coordinates_version", versions)
+    other = active.coordinates_version.ne(active.model_version.astype(str))
+    if other.any():
+        active.loc[other, "cif_qa_global_plddt"] = active.loc[other, "cif_plddt_mean"].round(2)
+    exclusions = _typed_exclusions(_build_exclusions(full_requested, downloads, parses))
     if len(full_requested) != len(active) + len(exclusions):
         raise RuntimeError("requested != training_eligible + excluded")
     if set(exclusions.model_id.astype(str)) != (
@@ -500,8 +493,6 @@ def export_cif_only(
         contract = {
             "schema_version": EXPORT_CONTRACT_SCHEMA_VERSION,
             "policy": EXPORT_POLICY,
-            "min_model_plddt": min_model_plddt,
-            "low_model_plddt_count": len(low_plddt),
             "requested_model_count": len(full_requested),
             "download_success_count": download_success,
             "download_failure_count": len(full_requested) - download_success,
@@ -553,8 +544,6 @@ def export_cif_only(
     return {
         "status": "PASS",
         "policy": EXPORT_POLICY,
-        "min_model_plddt": min_model_plddt,
-        "low_model_plddt_count": len(low_plddt),
         "requested_model_count": len(full_requested),
         "model_count": len(active),
         "unique_model_ids": int(active.model_id.nunique()),

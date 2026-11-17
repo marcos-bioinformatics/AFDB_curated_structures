@@ -104,7 +104,7 @@ def test_retry_failed_recovers_the_download_failure_of_a_complete_batch(
     assert "download  PASS  2 downloaded, 1 permanent failures" in out
     assert "1 permanent failures (1 download, 0 parse) are exclusions: afdb batch run --retry-failed" in out
     manifest = _manifest(root)
-    assert (manifest["status"], manifest["training_model_count"], manifest["excluded_count"]) == (
+    assert (manifest["status"], manifest["active_model_count"], manifest["excluded_count"]) == (
         "COMPLETE",
         2,
         1,
@@ -143,7 +143,7 @@ def test_retry_failed_recovers_the_download_failure_of_a_complete_batch(
     assert "compact   PASS  1 shards, 3 rows (replaced the shards of 2 models)" in out
     assert "permanent failures" not in out.split("compact")[-1]
     manifest = _manifest(root)
-    assert (manifest["status"], manifest["training_model_count"], manifest["excluded_count"]) == (
+    assert (manifest["status"], manifest["active_model_count"], manifest["excluded_count"]) == (
         "COMPLETE",
         3,
         0,
@@ -243,14 +243,13 @@ def test_transient_download_failures_keep_the_batch_from_completing(
     assert manifest["permanent_failures"]["total"] == 0
 
 
-def test_reexport_applies_another_plddt_threshold_without_downloading_or_parsing(
+def test_reexport_updates_an_older_export_and_finalize_selects_by_plddt(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
     log: list[str] = []
     root = _batch(tmp_path, monkeypatch, set(), log)
     argv = ["batch", "run", "--batch-root", str(root)]
     final = root / "final"
-    config = root / "config/cif_only_export.yaml"
 
     # --reexport works on a COMPLETE batch only, and it is not a retry.
     assert cli.main([*argv, "--reexport", "--retry-failed"]) == 2
@@ -259,7 +258,7 @@ def test_reexport_applies_another_plddt_threshold_without_downloading_or_parsing
     assert cli.main(argv) == 0
     capsys.readouterr()
     first = _manifest(root)
-    assert (first["status"], first["training_model_count"], first["excluded_count"]) == ("COMPLETE", 3, 0)
+    assert (first["status"], first["active_model_count"], first["excluded_count"]) == ("COMPLETE", 3, 0)
     files = {path: path.read_bytes() for path in sorted(final.rglob("*")) if path.is_file()}
     means = (
         pd.read_parquet(final / "afdb_cif_only_model_metadata_full.parquet")
@@ -269,33 +268,32 @@ def test_reexport_applies_another_plddt_threshold_without_downloading_or_parsing
     sent = len(log)
     parse_state = (root / "state/step3c/parse_state.sqlite").read_bytes()
 
-    # A threshold between the two lowest mean pLDDT values: one model leaves the training set.
-    threshold = float((means.iloc[0] + means.iloc[1]) / 2)
-    _edit(config, lambda d: d.update(min_model_plddt=threshold))
+    # A batch of an older version, whose export left out the models under its min_model_plddt:
+    # finalize refuses it until --reexport exports it again, without a request or a parse.
+    old = {**first, "export_contract_schema": "afdb.cif-only-export.contract.v2", "min_model_plddt": 70.0}
+    (root / "batch_manifest.json").write_text(json.dumps(old))
+    finalize = ["batch", "finalize", "--batch-manifest", str(root / "batch_manifest.json")]
+    finalize += ["--production-universe-manifest", str(tmp_path / "universe" / UNIVERSE_MANIFEST)]
+    finalize += ["--output", str(tmp_path / "dataset.json"), "--source-commit", "test"]
+    assert cli.main(finalize) == 3 and "--reexport" in capsys.readouterr().err
     assert cli.main([*argv, "--reexport"]) == 0
     out = capsys.readouterr().out
     assert out.startswith("batch b000: COMPLETE\n")
     assert [line.split()[0] for line in out.splitlines()[1:]] == ["reexport", "export", "compact", "complete"]
-    # Nothing was requested and nothing was parsed again.
     assert len(log) == sent
     assert (root / "state/step3c/parse_state.sqlite").read_bytes() == parse_state
-    manifest = _manifest(root)
-    assert (manifest["status"], manifest["training_model_count"], manifest["excluded_count"]) == (
-        "COMPLETE",
-        2,
-        1,
-    )
-    assert manifest["min_model_plddt"] == threshold
-    exclusions = pq.read_table(final / "cif_only_exclusions.parquet")
-    assert exclusions.column("model_id").to_pylist() == [means.index[0]]
-    assert exclusions.column("exclusion_stage").to_pylist() == ["training_policy"]
-    assert exclusions.column("exclusion_reason").to_pylist() == ["LOW_MODEL_PLDDT"]
-    training = json.loads((final / "training_backbone_manifest.json").read_text())
-    assert sum(shard["row_count"] for shard in training["shards"]) == 2
-
-    # Back to the first threshold: the first files again, byte for byte, and the same manifest.
-    _edit(config, lambda d: d.update(min_model_plddt=first["min_model_plddt"]))
-    assert cli.main([*argv, "--reexport"]) == 0
     assert {path: path.read_bytes() for path in sorted(final.rglob("*")) if path.is_file()} == files
     assert _manifest(root) == first
-    assert len(log) == sent
+
+    # The pLDDT threshold is finalize's: between the two lowest means, one model leaves the dataset.
+    threshold = float((means.iloc[0] + means.iloc[1]) / 2)
+    assert cli.main([*finalize, "--min-model-plddt", str(threshold)]) == 0
+    dataset = json.loads(capsys.readouterr().out)
+    selected = pd.read_parquet(tmp_path / dataset["selected_models"]["path"])
+    assert (dataset["active_total"], dataset["selected_total"]) == (3, 2)
+    assert sorted(selected.model_id) == sorted(means.index[1:])
+    assert (selected.cif_plddt_mean >= threshold).all() and set(selected.batch_id) == {"b000"}
+    # Each row points to its model in the training shards.
+    for shard, rows in selected.groupby("shard"):
+        ids = pq.read_table(tmp_path / shard, columns=["model_id"]).column(0).to_pylist()
+        assert [ids[row] for row in rows.shard_row] == rows.model_id.tolist()

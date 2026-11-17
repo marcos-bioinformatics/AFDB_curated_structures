@@ -6,6 +6,7 @@ production_universe:
   cluster_filter:
     rep_plddt_min_exclusive: 90
     avg_plddt_min_exclusive: 85
+  # afdb universe --min-length and --max-length.
   model_length_min_inclusive: 40
   model_length_max_inclusive: 1200
   ranking_seed: 20260809
@@ -25,11 +26,14 @@ parse:
     timeout_seconds: 120
 
 training_export:
+  # Every PARSED_OK model, whatever its pLDDT.
   policy: parsed_ok_only
-  # PARSED_OK models with mean pLDDT below this are excluded from training (LOW_MODEL_PLDDT).
-  min_model_plddt: 70.0
   training_models_per_backbone_shard: 5000
   plddt_dtype: float32
+
+dataset:
+  # afdb batch finalize --min-model-plddt: the models with a lower mean pLDDT are left out.
+  min_model_plddt: 70.0
 
 # Worker counts are not optimized for the future host. Benchmark these there.
 future_worker_benchmark_candidates: [8, 12, 16, 20, 24]

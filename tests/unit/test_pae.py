@@ -167,6 +167,20 @@ def test_each_excluded_model_has_the_reason_of_its_first_failed_rule(changes: di
     assert reason in REASONS
 
 
+def test_coordinates_of_another_version_need_the_pae_imported_with_them() -> None:
+    rows = [
+        valid_row(f"AF-P{index}-F1", model_version="6", coordinates_version=v)
+        for index, v in enumerate("446")
+    ]
+    eligibility = evaluate(pd.DataFrame(rows), imported=["AF-P1-F1"]).set_index("model_id")
+    assert eligibility.exclusion_reason.to_dict() == {
+        "AF-P0-F1": "NO_PAE_FOR_COORDINATES",
+        "AF-P1-F1": None,
+        "AF-P2-F1": None,
+    }
+    assert eligibility.pae_version.to_dict() == {"AF-P0-F1": "4", "AF-P1-F1": "4", "AF-P2-F1": "6"}
+
+
 @pytest.mark.parametrize("changes", [{"model_version": "v4"}, {"model_id": "AF-P1/../x"}])
 def test_an_unsafe_model_id_or_version_is_refused(changes: dict) -> None:
     with pytest.raises(IntegrityError, match="invalid model_id or model_version"):

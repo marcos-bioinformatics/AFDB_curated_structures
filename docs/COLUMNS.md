@@ -2,13 +2,14 @@
 
 What every column of the per-model metadata and of the per-residue backbone rows means.
 
-The metadata of the training models is `final/afdb_cif_only_model_metadata_full.parquet`, one
-row per active model of a batch: the columns of the universe, then those of the Step 3 parse
-with the prefix `cif_`, then two export columns. The Step 3 parse writes the same columns
+The metadata of the active models (every `PARSED_OK` model, whatever its pLDDT) is
+`final/afdb_cif_only_model_metadata_full.parquet`, one row per active model of a batch: the columns of the universe, then those of the Step 3 parse
+with the prefix `cif_`, then two export columns (a third, `coordinates_version`, follows
+`model_version`). The Step 3 parse writes the same columns
 without the prefix, for every requested model, in `data/parquet/step3c_model_metadata.parquet`
 (null for the models without a parse). There the counts are stored as floating-point numbers,
 because of those nulls, and the published table keeps their type. The compact export
-`final/afdb_cif_only_model_metadata_compact.csv.gz` holds 54 of these columns
+`final/afdb_cif_only_model_metadata_compact.csv.gz` holds 55 of these columns
 (`afdb.export.COMPACT_COLUMNS`).
 
 pLDDT values are those of AlphaFold DB (0-100). Distances are in Angstrom. "Residues" are the
@@ -24,11 +25,11 @@ From the production universe (`afdb universe`), unprefixed.
 | `model_id` | AlphaFold DB model id (`AF-<accession>-F<n>`, or an opaque `AF-<digits>` id) |
 | `accession` | UniProt accession of the model |
 | `entry_id` | Member id of the model in the AFDB clusters files (its accession) |
-| `model_version` | AlphaFold DB version of the model file |
+| `model_version` | AlphaFold DB version of the model in the universe, the file the pipeline downloads (see `coordinates_version`) |
 | `model_start`, `model_end` | First and last residue of the model in the UniProt sequence |
 | `model_length` | Residues of the model, `model_end - model_start + 1` |
-| `length_bin` | Bin of `model_length` (`40-49`, `50-99`, `100-199`, `200-399`, `400-799`, `800-1200`) |
-| `rep_id` | Representative of the Foldseek cluster of the model, the unit of the split |
+| `length_bin` | Bin of `model_length` (`40-49`, `50-99`, `100-199`, `200-399`, `400-799`, `800-1200` with the default lengths of the universe) |
+| `rep_id` | Representative of the Foldseek cluster of the model: group by it to split train, validation and test by cluster |
 | `is_representative` | The model is its cluster's representative |
 | `is_dark` | `isDark` of the AFDB clusters: 1 for a dark cluster, without functional annotation |
 | `n_members` | Members of the cluster (`nMem`) |
@@ -98,8 +99,8 @@ summed over chains (the longest span: the maximum); a non-finite pLDDT is not lo
 
 | Column | Meaning |
 |---|---|
-| `cif_qa_global_plddt` | Global pLDDT the CIF reports (`_ma_qa_metric_global`, rounded as in AlphaFold DB) |
-| `cif_plddt_mean` | Mean per-residue pLDDT; the training policy excludes a model below `min_model_plddt` (70) |
+| `cif_qa_global_plddt` | Global pLDDT the CIF reports (`_ma_qa_metric_global`, rounded as in AlphaFold DB); for a v4 file (`coordinates_version` 4), whose value is the per-atom mean, the per-residue mean rounded to two decimals as in v6 |
+| `cif_plddt_mean` | Mean per-residue pLDDT; `afdb batch finalize` selects the models with at least `--min-model-plddt` (70 by default) |
 | `cif_plddt_median`, `cif_plddt_min` | Median and minimum per-residue pLDDT |
 | `cif_plddt_q05`, `cif_plddt_q10`, `cif_plddt_q25` | 5th, 10th and 25th percentiles of the per-residue pLDDT |
 | `cif_fraction_plddt_ge_90` | Fraction of residues with pLDDT >= 90 (very high confidence) |
@@ -153,6 +154,7 @@ residues; on a DSSP failure they are null and the model stays.
 |---|---|
 | `cif_pipeline_version` | Version of the parser that wrote the row (`afdb.versions.PARSER_VERSION`) |
 | `cif_model_schema_version` | Version of the columns of the row (`afdb.versions.MODEL_SCHEMA_VERSION`) |
+| `coordinates_version` | AlphaFold DB version of the parsed CIF file (export column, after `model_version`, also in the compact export and the selected models of `afdb batch finalize`): `model_version`, or 4 for a v4 file imported with `afdb batch import --allow-v4` |
 | `final_status` | `COMPLETE`: an active model with its metadata and backbone row (compact export column) |
 | `warnings` | Empty for an active model (compact export column) |
 

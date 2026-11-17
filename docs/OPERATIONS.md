@@ -8,13 +8,13 @@ the backbone rows.
 ## Environment
 
 ```bash
-conda env create -f environment.yml    # Python 3.11, pinned dependencies, mkdssp, MMseqs2, Foldseek
+conda env create -f environment.yml    # Python 3.11, pinned dependencies, mkdssp
 conda activate afdb
 pip install -e .
 ```
 
 `environment.yml` is the validated environment: every Python dependency and the external tools
-(DSSP 4.5.8, MMseqs2 18.8cc5c, Foldseek 10.941cd33) at the exact versions the test suite passes
+(DSSP 4.5.8) at the exact versions the test suite passes
 with, the Python packages from conda-forge so that they load the environment's own `libstdc++`
 (see the comment at its top). `pyproject.toml` declares compatible ranges instead (the tested
 versions as lower bounds) and Python 3.11 or 3.12: the suite also passes on Python 3.12, with
@@ -23,8 +23,7 @@ the same versions except PyYAML 6.0.3. Outside conda, `pip install -e .` plus a 
 included. For development, `pip install -e '.[dev]'` adds pytest and ruff: `pytest`,
 `ruff format --check` and `ruff check` must pass. GitHub Actions runs the three on pushes to
 `main` and on pull requests (`.github/workflows/ci.yml`), in the `environment.yml` environment;
-the tests need no network, and the split integration test runs there with the real MMseqs2 and
-Foldseek.
+the tests need no network.
 
 ## Production universe
 
@@ -59,9 +58,12 @@ gates) is the input of every batch; `production_universe_manifest.json` is neede
   (`ambiguous_entry_id_count`).
 - **Models.** `afdb universe` joins the other members to their rows of `accession_ids.csv`
   (`accession_join`) and keeps the valid ones (a non-empty model_id, a positive model_version
-  and `1 <= model_start <= model_end`; `invalid_model_rows`) of 40 to 1,200 residues,
-  `model_end - model_start + 1` (`out_of_length_range_rows`), once per model_id
-  (`duplicate_model_id_count`).
+  and `1 <= model_start <= model_end`; `invalid_model_rows`) of `--min-length` to `--max-length`
+  residues, `model_end - model_start + 1` (40 and 1,200 by default; `model_length_min`,
+  `model_length_max`, `out_of_length_range_rows`), once per model_id
+  (`duplicate_model_id_count`). Other lengths add the suffix `_len<MIN>-<MAX>` to the outputs.
+  `length_bin` groups the lengths in bins that start at 50, 100, 200, 400 and 800 residues, the
+  first from the minimum length and the last up to the maximum.
 - **Model ID class.** Only model_ids of the AFDB UniProt class `AF-<accession>-F<n>` (the
   model's own accession, n >= 1), the models the AFDB Foldseek clusters were computed on.
 - **One model per range.** Among the `AF-<accession>-F<n>` models of one accession,
@@ -78,8 +80,13 @@ gates) is the input of every batch; `production_universe_manifest.json` is neede
 - **Rank.** `global_rank` orders the models by `SHA256('20260809\t' + model_id)`, then model_id
   (`ranking_seed`, `ranking_definition`).
 - **Cap.** With `--max-members-per-cluster K` each cluster keeps at most K models, those of its
-  representative first, then the others by global rank (`cluster_cap`; the outputs carry the
-  suffix `_k<K>`). `cluster_universe_size` counts the models of the cluster before the cap.
+  representative first, then the others by `SHA256('20260809\tcap\t' + model_id)`, an order
+  independent of the global rank (`cluster_cap`; the outputs carry the suffix `_k<K>`). Choosing
+  them by global rank would give the kept models the first ranks too, so the first batches of a
+  capped universe would over-represent large clusters, long models and members other than the
+  representative. The manifest (`cap_order`) and the Parquet metadata (`afdb.cap_order`) of a
+  capped universe record this order. `cluster_universe_size` counts the models of the cluster
+  before the cap.
 
 The manifest also records the source files with their sha256 and download date, the universe
 fingerprint, the model and cluster counts (`model_count`, `unique_rep_id`...), the model length
@@ -106,7 +113,11 @@ root.
    (`production_universe`, the `afdb.universe` metadata of the Parquet) and the Parquet sha256
    (`production_universe_sha256`).
    `--rank-start auto` starts after the last COMPLETE batch under `--workspace-root`;
-   overlapping rank intervals are refused.
+   overlapping rank intervals are refused. A universe that left models out by the cap without
+   recording its cap order (`afdb.cap_order`; universe manifests of schema v5 and earlier) was
+   capped by an earlier version, whose order may differ: those up to commit a0a7202 kept each
+   cluster's first models by global rank, a biased sample. It is refused (exit 3) until
+   `afdb universe` builds it again.
 
 2. **Run**:
 
@@ -132,15 +143,17 @@ root.
    - *parse*: canonical Step 3 shards of 200 models in `data/parquet/step3c/` with per-model
      and per-residue metadata and DSSP secondary structure ([COLUMNS.md](COLUMNS.md) describes
      the columns).
-   - *export*: `final/afdb_cif_only_model_metadata_full.parquet` (101 columns: the universe
-     columns, the Step 3 ones with the prefix `cif_`, `final_status` and `warnings`), the 54 of
+   - *export*: `final/afdb_cif_only_model_metadata_full.parquet` (103 columns: the universe
+     columns, `coordinates_version`, the Step 3 ones with the prefix `cif_`, `final_status` and
+     `warnings`), the 55 of
      them of `final/afdb_cif_only_model_metadata_compact.csv.gz`, and the exclusions,
      `final/cif_only_exclusions.parquet` and the same table tab-separated in
      `final/cif_only_exclusions.tsv.gz` (both with the same columns and types when empty).
-     `PARSED_OK` models with a mean pLDDT of at least `min_model_plddt` (70 by default, in
-     `config/cif_only_export.yaml`) are the active training models; low-pLDDT models
-     (`LOW_MODEL_PLDDT`), `PARSED_WITH_WARNINGS` models and download or parse failures are
-     explicit exclusions. The invariant is `requested = active + excluded`. The run provenance
+     Every `PARSED_OK` model is active, whatever its pLDDT: the pLDDT threshold is applied by
+     `afdb batch finalize` (step 3). `PARSED_WITH_WARNINGS` models (more than one chain, chain
+     breaks, a length that does not match the universe...: their `exclusion_reason` is the parse
+     reason codes) and download or parse failures are explicit exclusions, with
+     `exclusion_stage` `download` or `parse`. The invariant is `requested = active + excluded`. The run provenance
      of the parse (`cif_parsed_at_utc`, `cif_parse_elapsed_seconds` and the CIF paths
      `cif_discovered_path` and `cif_expected_raw_path`, relative to the batch root) is kept
      apart in `final/provenance.parquet`, one row per requested model, so that the published
@@ -158,8 +171,7 @@ root.
    the complete stage, also available as `afdb batch complete`. Each stage reads its config in
    the batch, so a setting is changed there before the run reaches the stage:
    `config/step3_download.yaml` (download), `config/step3_parse.yaml` (parse) and
-   `config/cif_only_export.yaml` (export and compact: `min_model_plddt`,
-   `training_models_per_backbone_shard`). The export takes the exact exclusion reasons from the
+   `config/cif_only_export.yaml` (compact: `training_models_per_backbone_shard`). The export takes the exact exclusion reasons from the
    download and parse states of the batch.
 
 3. **Finalize** the dataset once the batches are COMPLETE (offline, no parsing):
@@ -168,140 +180,42 @@ root.
    afdb batch finalize --batch-manifest WORK/b000/batch_manifest.json \
        --batch-manifest WORK/b001/batch_manifest.json \
        --production-universe-manifest OUT/production_universe_manifest.json \
-       --output dataset_manifest.json --source-commit "$(git rev-parse --short HEAD)"
+       --output dataset_manifest.json --min-model-plddt 70 \
+       --source-commit "$(git rev-parse --short HEAD)"
    ```
+
+   The dataset is the active models with a mean pLDDT (`cif_plddt_mean`) of at least
+   `--min-model-plddt` (70 by default). Next to the manifest, `<its name>_models.parquet`
+   (`dataset_manifest_models.parquet` here) has one row per selected model, in the order of the
+   training shards: `model_id`, `coordinates_version`, `rep_id`, `cif_plddt_mean`, `batch_id`,
+   `shard` (the training shard, relative to the manifest) and `shard_row` (its row in the shard).
+   The manifest records the threshold, `selected_total`, `selected_count` per batch and the file
+   with its sha256 and fingerprint (`selected_models`). That file is the dataset: the shards it
+   points to (`shards`), like `active_total` and `global_active_universe`, cover every active
+   model, whatever its pLDDT. Another threshold only needs another finalize, with another
+   `--output`; any other filter can read the metadata of the batches, which keeps every active
+   model.
 
    It accepts only COMPLETE batches of the given production universe (the fingerprint and
    Parquet sha256 in each `batch_manifest.json` must be those of
    `production_universe_manifest.json`, otherwise exit 4; a universe written before the
    fingerprints has none on either side and is matched by its sha256), verifies their hashes,
-   rejects overlapping rank intervals, a model active in two batches and batches exported with
-   different `min_model_plddt`, and computes the global active-universe fingerprint with a
-   streaming merge. It also refuses (exit 3) a batch with transient download failures it did
+   rejects overlapping rank intervals and a model active in two batches, and computes the global
+   active-universe fingerprint with a streaming merge. It also refuses (exit 3) a batch with transient download failures it did
    not accept; the dataset manifest records the definitive and the accepted transient download
    failures per batch and in total (`download_failures`,
-   `batches_with_accepted_transient_failures`).
-
-4. **Split**: `afdb split --universe ... --out ... --dataset-manifest dataset_manifest.json`
-   assigns train/val/test by Foldseek cluster and audits sequence and structure leakage with
-   MMseqs2 and Foldseek (see `afdb split --help` and [Split tiers](#split-tiers-and-their-sensitivity)).
-   Foldseek reads the batch CIF files.
+   `batches_with_accepted_transient_failures`). A batch exported by an older version left its
+   low-pLDDT models out of the export: the complete stage records the schema of the export
+   contract (`export_contract_schema`), and finalize refuses (exit 3) a batch whose export is
+   not the current one (v3; the batches of commit a0a7202 record none) until
+   `afdb batch run --reexport` exports it again.
 
 Keep the raw CIF files until the dataset is final: the parse cannot be redone offline without
-them and the split audit reads them. Never resume a batch whose CIF files were deleted on
-purpose; if they are removed from a validated batch, keep its SQLite state, Parquet files,
+them. Never resume a batch whose CIF files were deleted on purpose; if they are removed from a validated batch, keep its SQLite state, Parquet files,
 manifests and reports, and record that a reparse needs a new download.
 
 Only one download or parse may work in a batch at a time (lock file `.afdb-step3.lock`): a second
 `afdb batch run` on the same batch stops with exit code 6.
-
-## Split tiers and their sensitivity
-
-`afdb split` assigns whole Foldseek clusters to train, val and test, then audits the active
-models of the batches it is given: val/test against train with MMseqs2 (sequence leaks move
-their cluster to train) and Foldseek in TM-align mode (structural similarity, reported). Every
-val and test cluster gets a tier: `fold_novel` when no audited model has a structural hit
-`max(qtmscore, ttmscore) >= --fold-tm` (0.5) to an audited train model, `seq_novel` when one
-has, `unaudited` when none of its models was audited. The rules:
-
-- **Assignment.** Over the whole universe and without structures, every cluster (`rep_id`) goes
-  whole to one split. The clusters are stratified by size (`size_bin`: the models of the cluster
-  in the universe, `cluster_universe_size`, in bins from 1, 2, 5, 11, 51, 201 and 1001),
-  representative length (`rep_length_bin`: `rep_length`, or the median `model_length` of the
-  cluster when it is null, in bins from 0, 100, 200, 400 and 800) and `is_dark`. Within a
-  stratum of n clusters ordered by `SHA256('<seed>\t' + rep_id)`, the cluster at position i
-  (from 0) takes u = (i + 0.5) / n and goes to val when u < f_val, to test when
-  u < f_val + f_test and to train otherwise: round(n x f) clusters of each split per stratum,
-  whatever the order of the input.
-- **Sequence leaks.** MMseqs2 `easy-search` of the val/test sequences (queries) against the
-  train sequences (targets), `residue_letters_1` of the training shards, keeps every hit with an
-  E-value of at most 1e-3. `fident` is identical residues / alignment length (`--seq-id-mode
-  0`), `qcov` and `tcov` the fractions of the query and of the target covered by the alignment.
-  A pair leaks when `fident >= --seq-id` (0.3) and `max(qcov, tcov) >= --seq-cov` (0.5): the
-  alignment covers at least that fraction of the query or of the target. Sequence leaks are
-  always enforced.
-- **Structural hits.** Foldseek `easy-search` in TM-align mode (`--alignment-type 1`, with the
-  default 3Di prefilter and `--max-seqs`) of the val/test structures (queries) against the train
-  structures (targets), the batch CIF files. `qtmscore` is the TM-score normalised by the query
-  (val/test model) length, `ttmscore` by the target (train model) length; the score of a pair is
-  `max(qtmscore, ttmscore)`, so a hit normalised by either length counts, and the pair is a
-  structural hit when its score is at least `--tm` (0.5). With `--structure-action report` (the
-  default) structural hits are measured and reported; with `enforce` they also move clusters,
-  like sequence leaks.
-- **Rounds.** Every val/test cluster with a model in an enforced pair moves whole to train.
-  Round 1 searches the val/test models against all train models; each later round searches the
-  remaining val/test models against the models moved in the previous round, with both tools,
-  until a round moves nothing (status `AUDITED`, `converged`) or `--max-rounds` rounds ran
-  (status `NOT_CONVERGED`, exit code 1). Only audited models are searched, and val is not
-  searched against test. `leakage_pairs.tsv` holds the pairs at or above the threshold of their
-  kind: the sequence leaks and structural hits of the rounds (`search` `prefilter`) and the
-  structural hits of the fold_novel check (`search` `exhaustive`, numbered after the last
-  round); `enforced` pairs moved their val/test cluster to train, the others are reported only.
-- **Measurement.** For every audited model whose cluster ends in val or test,
-  `model_split.parquet` records its best hits to the final train models over all rounds (round
-  1 against the initial train models, each later one against the models just moved, so the
-  measurement is complete when the audit converged). `struct_max_tm_to_train` is the highest
-  `max(qtmscore, ttmscore)` among its Foldseek alignments to train, with that alignment's
-  qtmscore (`struct_best_qtm`), ttmscore (`struct_best_ttm`), train model
-  (`struct_best_target`) and search (`struct_best_search`: `prefilter`, or `exhaustive` when the
-  fold_novel check found a higher score); `struct_hit_to_train` is `struct_max_tm_to_train >=
-  --tm`. `seq_max_id_to_train` is the highest `fident` among its MMseqs2 hits to train (E-value
-  <= 1e-3, any coverage; ties go to the larger `max(qcov, tcov)`), with that hit's
-  `seq_best_qcov`, `seq_best_tcov` and `seq_best_target`. They are null when the tool reported no
-  alignment to train (`struct_hit_to_train` is then false). Train models are not measured; a
-  multi-chain model takes its best chain.
-- **Tiers.** `val_tier` and `test_tier` of `cluster_split.parquet` come from the audited models
-  of each val and test cluster: `fold_novel` when none has `struct_max_tm_to_train >= --fold-tm`
-  (a model without any Foldseek alignment to train has no hit), `seq_novel` otherwise (separated
-  from train by cluster and by sequence, but structurally similar to a train model), `unaudited`
-  when none was audited; null for train clusters and with `--no-structure-audit`. The main tier
-  is val and test as a whole: whole clusters without a sequence leak to train, whose structural
-  similarity to train is measured (`report`) or, with `enforce`, without a structural hit found
-  by the rounds. The novel-fold tier is the fold_novel clusters of val and test; seq_novel
-  clusters belong to the main tier only, and unaudited ones were not checked. `tier_search` says
-  what a fold_novel or seq_novel tier rests on: `exhaustive` (the fold_novel check), `prefilter`
-  (the rounds alone) or `none` (there was no audited train model).
-
-"fold_novel" is only as strong as the search behind it:
-
-- **Coverage.** Only the audited train models are searched. `split_manifest.json` records in
-  `tiers.train_coverage` the audited train models and clusters against the train models and
-  clusters of the universe (`universe_train_model_fraction`, `..._cluster_fraction`) and, with
-  `--dataset-manifest`, whether every active model of the dataset was audited. The tiers are
-  final for a dataset (`tiers.scope` `dataset`, `provisional` false) only when it was; otherwise
-  `scope` is `audited_batches` and `provisional` true. `cluster_split.parquet` carries the same
-  per held-out cluster (`tier_scope`, `tier_provisional`, `tier_audited_train_fraction`: the
-  audited fraction of the dataset's train models, or of the universe's without a complete
-  dataset), and `model_split.parquet` `tier_provisional`. With `--batch-root` alone the tiers
-  are always provisional. The 200-model demo batch of `examples/` audits 182 of the 6,638,846
-  train models of the universe (fewer than 3 in 100,000): its fold_novel cluster only has no hit
-  among those 182.
-- **Search.** The audit rounds use Foldseek's default 3Di prefilter (and `--max-seqs` 1000),
-  which can miss pairs with a TM-score of 0.5 or more. So the fold_novel candidates (the val/test
-  clusters without a hit at `--fold-tm` after the rounds) are aligned with every audited train
-  model without prefilter: `--exhaustive-search 1`, `-e inf` and `--max-seqs` set to the number
-  of train models. Its hits join the measurement (`struct_best_search` `exhaustive`), the tiers
-  and `leakage_pairs.tsv` (`search` `exhaustive`, never enforced, numbered after the last
-  round): with `--structure-action enforce`, a structural hit that only this check finds leaves
-  its cluster in val/test, as seq_novel. `tier_search` says what each tier rests on:
-  `exhaustive` for the clusters of that check, `prefilter` for a seq_novel cluster found by the
-  rounds. Its cost is candidate models x audited train models TM-align alignments: trivial for a
-  batch, but for very large audits `--fold-novel-search prefilter` skips it (`tier_search` then
-  `prefilter` for every tier); the audit rounds themselves keep the prefilter.
-- **Scores.** Foldseek's TM-align mode (`--tmalign-fast 1` by default) aligns whole models: low
-  pLDDT tails lower the length-normalised TM-scores, so a hit can fall just under the threshold.
-- **Pairs not searched.** Val is not searched against test.
-
-`split_manifest.json` records the parameters and counts of these rules as data:
-`assignment` (seed, fractions, the lower bounds of the bins, number of strata),
-`audit.sequence` and `audit.structure` (thresholds, `action`, tool name, version and
-arguments; under `audit.structure.fold_novel_check` the search and arguments of the check),
-`audit.rounds` and the totals (`leak_pairs`, `leaking_models`, `moved_clusters`, `converged`),
-`audit.similarity` (per held-out split, the audited models and those with a structural hit to
-train), `counts` (clusters and models per split, `initial` and `final`) and `tiers`: `fold_tm`,
-`fold_novel_search`, the tier `counts`, `scope`, `provisional`, `train_coverage`,
-`tiers.fold_novel_check` (candidates, targets, hits and the clusters it moved to seq_novel) and
-`tiers.searches` (the tiers counted by search).
 
 ## Reproducible outputs
 
@@ -319,11 +233,8 @@ same bytes in `final/` except `final/provenance.parquet`, wherever the batch liv
 The manifests that point to other files store relative paths: `batch_manifest.json` the
 universe Parquet relative to the batch root (provenance only; the universe is matched by its
 fingerprint and sha256), `dataset_manifest.json` every batch root, training shard and the
-universe manifest relative to its own directory, and `split_manifest.json` and
-`model_split.parquet` (`batch_root`) the universe, batches and dataset manifest relative to the
-`--out` directory; the split manifest names MMseqs2 and Foldseek with their version, without
-their path. Moving a workspace as a whole keeps these paths valid: `afdb split
---dataset-manifest` resolves them from the manifest's directory.
+universe manifest relative to its own directory. Moving a workspace as a whole keeps these paths
+valid.
 
 The PAE table hashed in `pae_manifest.json` (`step4c_pae_metadata.parquet` and its CSV) follows
 the same rule: it holds no time and no path, and the stored PAE files are gzip-compressed without
@@ -399,14 +310,14 @@ DSSP 4.0.4, about 0.2 s per model) runs unchanged.
   would change.
 - **Re-export a batch**: `afdb batch run --batch-root WORK/b000 --reexport` exports, compacts and
   completes a COMPLETE batch again from its parsed models, without downloading or parsing
-  anything, so it needs no network. Use it after editing `config/cif_only_export.yaml`, for
-  example to lower `min_model_plddt` (a higher threshold needs no re-export: filter the metadata
-  by `cif_plddt_mean`). The batch is `RETRYING` until it completes again; if it stops part-way,
-  run the same command again (without the flag, `afdb batch run` would go on with it as a retry
-  and attempt the failed downloads). The transient download failures the batch had accepted stay
-  accepted. Every batch of a dataset must be exported with the same `min_model_plddt`
-  (`afdb batch finalize` refuses a mix), and like a retry the re-export is refused once
-  `afdb batch pae` has run on the batch. It cannot be combined with `--retry-failed`.
+  anything, so it needs no network. Use it on a batch exported by an older version, which left
+  the models under its `min_model_plddt` out of the export: afterwards every `PARSED_OK` model
+  is active and `afdb batch finalize` accepts the batch. The batch is `RETRYING` until it
+  completes again; if it stops part-way, run the same command again (without the flag,
+  `afdb batch run` would go on with it as a retry and attempt the failed downloads). The
+  transient download failures the batch had accepted stay accepted. Like a retry, the re-export
+  is refused once `afdb batch pae` has run on the batch. It cannot be combined with
+  `--retry-failed`.
 - **Compact** reuses existing training shards built for the same active universe; shards built
   with another shard size or order are refused until `final/training_backbone_shards/` and
   `final/training_backbone_manifest.json` are removed. During a retry, shards built for other
@@ -418,6 +329,67 @@ disk), 4 integrity or identity mismatch, 5 runtime failure, 6 lock held, 130 int
 failure is reported in one line on stderr, `afdb <command>: <error type>: <message>` (a
 traceback precedes it only for an unexpected error type); `afdb batch run` also names the
 failing stage in its summary on stdout.
+
+## Bulk downloads and import
+
+`afdb batch run` downloads every CIF file its state does not record as downloaded. CIF files
+obtained in bulk can be imported into the batch first, or between two runs, so that the run
+downloads only the rest. The practical bulk source is the Google Cloud bucket of v4 models (it
+needs a Google account and `gcloud`); v6 files you already have (another project, an earlier run)
+are imported without `--allow-v4`. The v6 archives of the AlphaFold DB FTP area cover only
+Swiss-Prot and some reference proteomes, well under 1 % of the universe.
+
+```bash
+# model_id, model_version, file_name, ebi_url, destination, v4_bucket_object, download_state
+afdb batch files --batch-root WORK/b000 --out WORK/b000_files.tsv
+
+# Google Cloud bucket: the v4 files of the models not downloaded yet
+awk -F'\t' 'NR > 1 && $7 != "DOWNLOADED_UNPARSED" {print $6}' WORK/b000_files.tsv \
+    | gcloud storage cp --read-paths-from-stdin GCS_DIR/
+# and their v4 PAE files, only for the optional PAE step
+awk -F'\t' 'NR > 1 && $7 != "DOWNLOADED_UNPARSED" {print $6}' WORK/b000_files.tsv \
+    | sed 's/-model_v4\.cif$/-predicted_aligned_error_v4.json/' \
+    | gcloud storage cp --read-paths-from-stdin GCS_DIR/
+afdb batch import --batch-root WORK/b000 --from GCS_DIR --allow-v4
+
+# v6 files already at hand: <model_id>-model_v6.cif or .cif.gz under V6_DIR
+afdb batch import --batch-root WORK/b000 --from V6_DIR
+
+afdb batch run --batch-root WORK/b000
+```
+
+`afdb batch import` searches `--from` recursively for `<model_id>-model_v<N>.cif` and `.cif.gz`
+files. The file of a batch model whose N is its `model_version` passes the check of a download
+(`minimum_response_bytes`, an mmCIF data block, `_atom_site`), is stored uncompressed where the
+download stores it and is recorded `DOWNLOADED_UNPARSED` in the download state with its size,
+SHA-256 and `resolution_mode` `IMPORTED_V6`, so the download verifies and keeps it. A downloaded
+model is never replaced. `reports/step3b_import_report.tsv` gets a line per file and run with
+`IMPORTED` or the reason it was skipped (`NAME_NOT_RECOGNISED`, `V4_NOT_ALLOWED`,
+`VERSION_NOT_ACCEPTED`, `ALREADY_DOWNLOADED`, `CONTENT_INVALID:<reason>`, `UNREADABLE:<error>`);
+files of other models are only counted (`NOT_IN_BATCH`, in the summary on stdout). The import can
+be repeated, before or after a partial run, and takes the batch lock (exit 6 during a run); on a
+COMPLETE batch, import the files of its failed models and run `afdb batch run --retry-failed`.
+Like a retry, it is refused once `afdb batch pae` has run on the batch (exit 3). A file is
+recorded in the download state before it takes its place: an interrupted import leaves at worst a
+recorded file that is missing, which the next download fetches again from AlphaFold DB.
+
+The bucket holds v4 models (none of those new in v6). Some were predicted again for v6 with the
+same sequence, other coordinates and pLDDT, and the global pLDDT of a v4 file
+(`_ma_qa_metric_global`) is the per-atom mean, the per-residue one in v6. With `--allow-v4` a v4
+file is imported the same way (a v6 file of the model goes first), under the model's v6 file name,
+the batch's storage key, with `resolution_mode` `IMPORTED_V4`. The export gives it
+`coordinates_version` 4 and the per-residue mean as `cif_qa_global_plddt` (the pLDDT threshold
+of `afdb batch finalize` already uses the per-residue `cif_plddt_mean`); `batch_manifest.json`
+and the dataset manifest count the active models by version (`coordinates_versions`).
+
+The PAE must match the coordinates, so `afdb batch pae` never downloads the v6 PAE of a model with
+v4 coordinates. With `--allow-v4` the import also takes, for every model whose coordinates are v4,
+its `<model_id>-predicted_aligned_error_v4.json` (or `.json.gz`) under `--from`, once it is a PAE
+matrix of the model's length (the checks of [the PAE step](#pae-optional-step-4)), and stores it
+gzip-compressed with the PAE files, under its v4 name; the report says `PAE_IMPORTED`,
+`PAE_ALREADY_IMPORTED`, `PAE_COORDINATES_NOT_V4` (the model's coordinates are not v4) or
+`PAE_INVALID:<reason>`, and the summary counts `v4_pae_imported`. `afdb batch pae` validates it
+again and uses it; a model with v4 coordinates and no v4 PAE file gets `NO_PAE_FOR_COORDINATES`.
 
 ## Download rate-limit policy
 
@@ -512,9 +484,13 @@ afdb batch pae --batch-root WORK/b000 --yes       # download, validate and parse
 Without `--yes` (and without `--dry-run`) nothing is written or downloaded. The step reads only
 six columns of the batch's step-3 metadata (`model_id`, `model_version`, `parse_status`,
 `monomer_candidate_strict`, `model_length`, `coordinate_sequence_length`), whose universe
-fingerprint must be the batch's, and runs three stages under one lock (`state/step4b/pae.lock`):
+fingerprint must be the batch's, and the version of the coordinates in the download state
+(`resolution_mode`), and runs three stages under one lock (`state/step4b/pae.lock`). The PAE of a
+model is that of the AlphaFold DB version of its coordinates: the model's own, downloaded, or for
+v4 coordinates the v4 file imported with them (see [Bulk downloads and
+import](#bulk-downloads-and-import)), never the v6 one.
 
-1. **Eligibility** (`afdb.pae.eligibility`). A model gets a PAE when it passes four rules; the
+1. **Eligibility** (`afdb.pae.eligibility`). A model gets a PAE when it passes five rules; the
    first one it fails is its exclusion reason:
 
    | Reason | Rule failed |
@@ -522,7 +498,8 @@ fingerprint must be the batch's, and runs three stages under one lock (`state/st
    | `NOT_PARSED` | `parse_status` is `PARSED_OK` or `PARSED_WITH_WARNINGS` (the CIF exists and parsed) |
    | `NOT_STRICT_MONOMER` | `monomer_candidate_strict`: one model, one polymer entity, one polymer chain |
    | `MODEL_COORDINATE_LENGTH_MISMATCH` | `coordinate_sequence_length` equals `model_length`: the coordinates cover the model's residue range |
-   | `LENGTH_GT_MAXIMUM` | at most 1,200 residues (the universe stops there too) |
+   | `LENGTH_GT_MAXIMUM` | at most 1,200 residues (the default maximum of the universe) |
+   | `NO_PAE_FOR_COORDINATES` | the coordinates are of the model's own version, or a PAE file of their version was imported with them |
 
    The PAE of an eligible model must be a square matrix of `coordinate_sequence_length` residues.
 2. **Download** (`afdb.pae.download`). The version-pinned PAE JSON of each eligible model, with
@@ -534,7 +511,9 @@ fingerprint must be the batch's, and runs three stages under one lock (`state/st
    through a temporary file. The SQLite state `state/step4b/pae_download_state.sqlite` records
    each model with the size and sha256 of its file. An HTTP 404 or 410, or an invalid file, is a
    definitive failure: the model's row says `DOWNLOAD_FAILED` and why. Any other failure stops
-   the run before the table (exit 5); run the command again later to retry those models.
+   the run before the table (exit 5); run the command again later to retry those models. A
+   PAE file imported with v4 coordinates is not downloaded: it is validated the same way and
+   recorded in the state.
 3. **Parse** (`afdb.pae.metrics`). Every stored file is read once, checked against the sha256 of
    its download and validated again (a file that changed is downloaded again by the next run),
    and the table is written at the end: `data/parquet/step4c_pae_metadata.parquet` and
@@ -559,8 +538,8 @@ integers, 0 on the diagonal):
 
 The metrics of an empty set are null (no long range under 25 residues). `pae_manifest.json`,
 next to `batch_manifest.json`, records the outputs and their sha256, the pipeline version, the
-parameters and the counts (eligible, excluded by reason, with PAE metrics, download failures by
-reason). The core batch outputs are only read, and a COMPLETE `pae_manifest.json` makes the
+parameters and the counts (eligible, excluded by reason, with PAE metrics and by the version of
+their PAE, download failures by reason). The core batch outputs are only read, and a COMPLETE `pae_manifest.json` makes the
 command a no-op. An interrupted run resumes: the next run downloads only the models whose file
 is not stored yet (or no longer has its recorded size) and parses every stored file again; to
 recompute the table, for example with newer code, remove `pae_manifest.json` and run the command
@@ -575,14 +554,14 @@ The file in `config/production/` documents the defaults and is checked by the te
 
 | File | Role |
 |---|---|
-| `cif_only_template.yaml` | the batch defaults in one place (universe gates, download, parse, training export) |
+| `cif_only_template.yaml` | the defaults in one place (universe gates and lengths, download, parse, export, the pLDDT threshold of finalize) |
 
 The download and parse configs of a batch hold only keys that the code reads; an unknown
 top-level key is a configuration error (exit 2). In `step3_parse.yaml`,
 `qc.ca_ca_min_warning`/`ca_ca_max_warning` (2.5-4.5 A) and `qc.c_n_min_warning`/`c_n_max_warning`
 (1.0-1.8 A) bound the consecutive CA-CA and C-N distances outside which a pair is an intrachain
 break (`INTRACHAIN_BREAKS`). In `step3_download.yaml`, `storage.shard_characters` must be 2, the
-layout that the parse and the split read.
+layout that the parse reads.
 
 The parse workers (8) and the shard sizes are conservative defaults, not tuned to a host;
 benchmark the worker count (for example 8, 12, 16, 20 and 24) on the target machine before
@@ -599,20 +578,11 @@ changing it.
   files 1 and 5 downloaded before that date carry the uncorrected flags (`afdb select` records the
   download date). The page does not say whether the clustering or the pLDDT averages of file 2
   were recomputed from the v6 models, so the gate may rest on pLDDT values of other coordinates
-  than the v6 models this pipeline downloads. The per-model training policy mitigates it: every
-  active model has a mean pLDDT of at least 70 on its own v6 coordinates (`LOW_MODEL_PLDDT`
-  otherwise).
-- **Audit sensitivity.** Foldseek aligns and scores whole models, low-pLDDT tails included,
-  and the TM-scores are normalised by the full lengths, so a disordered tail lowers them;
-  Foldseek's `--mask-bfactor-threshold`, which would keep low-pLDDT residues out of the
-  prefilter seeds, is not used, and the audit rounds use the 3Di prefilter (see
-  [Split tiers](#split-tiers-and-their-sensitivity)).
-  MMseqs2 runs with its default `--max-seqs` (300 prefilter hits per query), so
-  `seq_max_id_to_train` is the closest train sequence among those hits, an approximation for
-  queries with very many homologues in train. Val is not searched against test.
+  than the v6 models this pipeline downloads. The per-model threshold of `afdb batch finalize`
+  mitigates it: it uses the mean pLDDT of each model's own coordinates.
 - **PAE eligibility.** `afdb batch pae` accepts `PARSED_WITH_WARNINGS` models as well as
-  `PARSED_OK` ones, so PAE is also downloaded and parsed for models that the export excludes
-  from training; filter the table on the training models when needed.
+  `PARSED_OK` ones, and whatever their pLDDT, so PAE is also downloaded and parsed for models
+  outside the dataset; filter the table on the selected models of `afdb batch finalize`.
 - **Download state writes.** The download state commits every state change of every model in its
   own SQLite transaction with `synchronous=FULL` (an fsync each), from the asyncio loop of the
   downloader: negligible at the 2 default connections, a limit if the concurrency were raised

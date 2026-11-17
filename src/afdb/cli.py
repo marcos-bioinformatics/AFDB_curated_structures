@@ -40,13 +40,6 @@ def _positive_int(value: str) -> int:
     return number
 
 
-def _fraction(value: str) -> float:
-    number = float(value)
-    if not 0.0 <= number <= 1.0:
-        raise argparse.ArgumentTypeError(f"outside [0, 1]: {value}")
-    return number
-
-
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="afdb", description="Reproducible AlphaFold DB pipeline")
     steps = parser.add_subparsers(dest="step", required=True, title="commands")
@@ -112,12 +105,20 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="K",
         help="at most K models per cluster: those of the representative (when it is in "
-        "the universe), then those with the lowest global rank; by default, all of "
-        "them. The universe, its manifest and its exclusion TSVs carry the suffix "
-        "_k<K>",
+        "the universe), then others in a fixed pseudo-random order independent of the "
+        "global rank; by default, all of them. The universe, its manifest and its "
+        "exclusion TSVs carry the suffix _k<K>",
     )
+    for option, bound, default in (("--min-length", "minimum", 40), ("--max-length", "maximum", 1200)):
+        universe.add_argument(
+            option,
+            type=_positive_int,
+            default=default,
+            help=f"{bound} model length in residues, model_end - model_start + 1 (default %(default)s); "
+            "other lengths than 40 and 1200 add the suffix _len<MIN>-<MAX> to the output names",
+        )
     universe.epilog = (
-        "Only models of 40 to 1,200 residues (model_end - model_start + 1) whose model_id is of the "
+        "Only models of --min-length to --max-length residues whose model_id is of the "
         "AFDB UniProt class, AF-<accession>-F<n> (the models the Foldseek clusters were computed on). "
         "One model per accession and residue range: among the "
         "AF-<accession>-F<n> models with the same accession, model_start and model_end, the one with the "
@@ -187,14 +188,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--reexport",
         action="store_true",
         help="export, compact and complete a COMPLETE batch again from its parsed models, without "
-        "downloading or parsing anything: it applies an edited config/cif_only_export.yaml "
-        "(min_model_plddt); the batch is RETRYING until it is COMPLETE again",
+        "downloading or parsing anything: a batch exported by an older version gets the export of "
+        "this one; the batch is RETRYING until it is COMPLETE again",
     )
     batch_run.epilog = (
         "The stages run in order and each resumes from its state: after an interruption (Ctrl+C, "
         "exit 130) or a failure, the same command continues where the batch stopped. Each stage "
         "reads its config in the batch: config/step3_download.yaml, config/step3_parse.yaml and "
-        "config/cif_only_export.yaml (min_model_plddt, the training shard size). "
+        "config/cif_only_export.yaml (the training shard size). The export keeps every model that "
+        "parses cleanly (PARSED_OK), whatever its pLDDT: afdb batch finalize selects. "
         "Permanent download failures are definitive (HTTP 404/410, model or version absent from the "
         "AlphaFold DB API) or transient (any other reason). Definitive download failures and parse "
         "failures become exclusions and the batch completes. Transient download failures do not show "
@@ -204,6 +206,30 @@ def build_parser() -> argparse.ArgumentParser:
         "(permanent_failures). A COMPLETE batch is not run again. --retry-failed works on a COMPLETE or "
         "partial batch, --reexport on a COMPLETE one; both are refused once the PAE step 4 has run on "
         "the batch, and they cannot be combined."
+    )
+    files = _command(
+        b, "files", "List the CIF files of a batch for a bulk download", _batch_files, batch_root
+    )
+    files.add_argument("--out", type=Path, help="TSV to write (default: stdout)")
+    import_ = _command(
+        b, "import", "Import bulk-downloaded CIF files into a batch", _batch_import, batch_root
+    )
+    import_.add_argument("--from", dest="source", type=Path, required=True, help="directory of CIF files")
+    import_.add_argument(
+        "--allow-v4",
+        action="store_true",
+        help="also import v4 files (the Google Cloud bucket): some v4 models differ from v6 ones; their "
+        "coordinates_version is 4 in the exported metadata and the manifests count them. The v4 PAE "
+        "files (<model_id>-predicted_aligned_error_v4.json[.gz]) of models with v4 coordinates are "
+        "imported too, for afdb batch pae, which never takes the v6 PAE of v4 coordinates",
+    )
+    import_.epilog = (
+        "Searches --from recursively for <model_id>-model_v<N>.cif and .cif.gz files. A file of a batch "
+        "model of its version (v6) passes the check of a download, is stored where afdb batch run stores "
+        "it and is recorded as downloaded (size, SHA-256), so the run keeps it and downloads the rest. "
+        "Downloaded models are never replaced; skipped files and their reasons go to "
+        "reports/step3b_import_report.tsv. On a COMPLETE batch, run afdb batch run --retry-failed after it. "
+        "Refused once afdb batch pae has run on the batch (exit 3)."
     )
     complete = _command(b, "complete", "Validate a batch and mark it COMPLETE", _batch_complete, batch_root)
     complete.add_argument(
@@ -240,9 +266,11 @@ def build_parser() -> argparse.ArgumentParser:
     pae.epilog = (
         "Eligible: the PARSED_OK and PARSED_WITH_WARNINGS strict monomers of the step-3 metadata whose "
         "coordinates cover their residue range, up to 1,200 residues; every other model gets its "
-        "exclusion reason. The PAE files are downloaded like the CIF files (2 connections, the same rate "
-        "limit and HTTP 429 cooldown), validated before they are stored and kept gzip-compressed in "
-        "data/raw/afdb_pae/json_gz; the download resumes from state/step4b. Writes "
+        "exclusion reason. The PAE follows the coordinates: for v4 coordinates (afdb batch import "
+        "--allow-v4), the v4 PAE file imported with them, never the v6 one (without it: "
+        "NO_PAE_FOR_COORDINATES). The PAE files are downloaded like the CIF files (2 connections, the "
+        "same rate limit and HTTP 429 cooldown), validated before they are stored and kept "
+        "gzip-compressed in data/raw/afdb_pae/json_gz; the download resumes from state/step4b. Writes "
         "data/parquet/step4c_pae_metadata.parquet (and its CSV) with one row per model, and "
         "pae_manifest.json next to batch_manifest.json, without touching the batch outputs; with a "
         "COMPLETE pae_manifest.json nothing is repeated. Downloads that failed for a reason that may "
@@ -267,113 +295,23 @@ def build_parser() -> argparse.ArgumentParser:
     finalize.add_argument(
         "--source-commit", required=True, help="code commit recorded in the dataset manifest"
     )
+    finalize.add_argument(
+        "--min-model-plddt",
+        type=_plddt_threshold,
+        default=70.0,
+        metavar="X",
+        help="the dataset is the active models with a mean pLDDT (cif_plddt_mean) of at least X "
+        "(default %(default)g)",
+    )
     finalize.epilog = (
-        "Refuses a batch with transient download failures it did not accept (exit 3): retry them "
-        "with afdb batch run --retry-failed or accept them with --accept-transient-failures. The "
-        "dataset manifest records the definitive and the accepted transient download failures."
-    )
-    split = _command(
-        steps,
-        "split",
-        "Assign train/val/test by Foldseek cluster (rep_id), enforce the "
-        "sequence separation and measure the structural one (fold_novel tier) in the COMPLETE "
-        "batches",
-        _split,
-        ("--universe", "production universe Parquet of afdb universe"),
-        ("--out", "output directory"),
-    )
-    split.add_argument(
-        "--batch-root",
-        type=Path,
-        action="append",
-        default=[],
-        help="COMPLETE batch whose active models are audited (repeatable)",
-    )
-    split.add_argument(
-        "--dataset-manifest", type=Path, help="manifest of afdb batch finalize: audit its batches"
-    )
-    # The defaults are those of afdb.split (DEFAULT_FRACTIONS, DEFAULT_SEED...).
-    split.add_argument(
-        "--fractions",
-        type=float,
-        nargs=3,
-        default=[0.90, 0.05, 0.05],
-        metavar=("TRAIN", "VAL", "TEST"),
-        help="cluster fractions (default %(default)s)",
-    )
-    split.add_argument("--seed", type=int, default=20261030, help="hash seed (default %(default)s)")
-    split.add_argument(
-        "--seq-id",
-        type=_fraction,
-        default=0.30,
-        help="minimum identity (MMseqs2 fident) of a sequence leak (default %(default)s)",
-    )
-    split.add_argument(
-        "--seq-cov",
-        type=_fraction,
-        default=0.50,
-        help="minimum query or target coverage, max(qcov, tcov) (default %(default)s)",
-    )
-    split.add_argument(
-        "--tm",
-        type=_fraction,
-        default=0.50,
-        help="minimum TM-score of a structural hit, max(qtmscore, ttmscore) in Foldseek's "
-        "TM-align mode: struct_hit_to_train, and a leak with --structure-action enforce "
-        "(default %(default)s)",
-    )
-    split.add_argument(
-        "--structure-action",
-        choices=("report", "enforce"),
-        default="report",
-        help="report: measure and report the structural similarity to train without moving "
-        "clusters; enforce: also move to train the val/test clusters with a structural "
-        "hit (default %(default)s)",
-    )
-    split.add_argument(
-        "--fold-tm",
-        type=_fraction,
-        default=0.50,
-        help="TM-score, max(qtmscore, ttmscore), from which an audited model's hit to train "
-        "makes its val/test cluster seq_novel instead of fold_novel (default %(default)s)",
-    )
-    split.add_argument(
-        "--fold-novel-search",
-        choices=("exhaustive", "prefilter"),
-        default="exhaustive",
-        help="exhaustive: align the fold_novel candidates with every audited train model without "
-        "Foldseek's prefilter (--exhaustive-search 1), so that 'no hit' is not a prefilter artefact; "
-        "prefilter: keep the tiers of the audit rounds alone, cheaper on very large audits "
-        "(default %(default)s)",
-    )
-    split.add_argument("--mmseqs", default="mmseqs", help="MMseqs2 executable (default %(default)s)")
-    split.add_argument("--foldseek", default="foldseek", help="Foldseek executable (default %(default)s)")
-    split.add_argument(
-        "--threads", type=_positive_int, default=8, help="MMseqs2 and Foldseek threads (default %(default)s)"
-    )
-    split.add_argument(
-        "--max-rounds", type=_positive_int, default=10, help="maximum audit rounds (default %(default)s)"
-    )
-    split.add_argument("--no-structure-audit", action="store_true", help="audit the sequence only")
-    split.add_argument(
-        "--dry-run", action="store_true", help="validate and show the plan without writing or searching"
-    )
-    split.epilog = (
-        "Without --batch-root or --dataset-manifest it only writes the per-cluster assignment of the whole "
-        "universe (cluster_split.parquet and split_manifest.json). With batches, it searches the val/test "
-        "models against the train ones with MMseqs2 (sequences from the training shards) and Foldseek (the "
-        "batch CIF files); every val/test cluster with a sequence leak moves to train and the next round "
-        "searches the remaining val/test models against the moved ones, until a round without leaks. The "
-        "structural similarity to train is measured per model (struct_max_tm_to_train, "
-        "struct_hit_to_train) without moving anything, except with --structure-action enforce. Every test "
-        "and val cluster gets a tier (test_tier, val_tier): fold_novel if no audited model reaches "
-        "--fold-tm with an audited train model, seq_novel if one does, unaudited if none was audited. "
-        "The rounds search with Foldseek's prefilter; the fold_novel candidates are then checked "
-        "without it (--fold-novel-search). The tiers are relative to the audited train models: "
-        "provisional (tier_provisional, tier_scope audited_batches) unless every active model of the "
-        "--dataset-manifest dataset was audited; split_manifest.json records the audited fraction of "
-        "train (tiers.train_coverage). It also writes model_split.parquet, leakage_pairs.tsv and "
-        "moved_clusters.tsv. Exits with code 1 if --max-rounds is reached with leaks."
+        "Writes the dataset manifest and, next to it, <its name>_models.parquet: one row per selected "
+        "model with model_id, rep_id, cif_plddt_mean, batch_id, its training shard (relative to the "
+        "manifest) and its row in the shard. Another threshold only needs finalize again. Refuses a "
+        "batch with transient download failures it did not accept (exit 3): retry them with afdb "
+        "batch run --retry-failed or accept them with --accept-transient-failures; and a batch "
+        "exported by an older version, which left out its low-pLDDT models (exit 3): afdb batch run "
+        "--reexport exports it again. The dataset manifest records the definitive and the accepted "
+        "transient download failures."
     )
     return parser
 
@@ -423,6 +361,8 @@ def _universe(args: argparse.Namespace) -> int:
             memory_limit=args.memory_limit,
             threads=args.threads,
             max_members_per_cluster=args.max_members_per_cluster,
+            min_length=args.min_length,
+            max_length=args.max_length,
         )
     )
 
@@ -447,6 +387,20 @@ def _batch_run(args: argparse.Namespace) -> int:
     )
 
 
+def _batch_files(args: argparse.Namespace) -> int:
+    from .batch import batch_files
+
+    frame = batch_files(args.batch_root)
+    frame.to_csv(args.out or sys.stdout, sep="\t", index=False, lineterminator="\n")
+    return _print({"models": len(frame), "out": str(args.out)}) if args.out else 0
+
+
+def _batch_import(args: argparse.Namespace) -> int:
+    from .batch import import_batch_files
+
+    return _print(import_batch_files(args.batch_root, args.source, allow_v4=args.allow_v4))
+
+
 def _batch_complete(args: argparse.Namespace) -> int:
     from .batch import complete_batch
 
@@ -468,35 +422,9 @@ def _batch_finalize(args: argparse.Namespace) -> int:
             args.production_universe_manifest,
             args.output,
             source_commit=args.source_commit,
+            min_model_plddt=args.min_model_plddt,
         )
     )
-
-
-def _split(args: argparse.Namespace) -> int:
-    from .split import run_split
-
-    document = run_split(
-        args.universe,
-        args.out,
-        batch_roots=args.batch_root,
-        dataset_manifest=args.dataset_manifest,
-        fractions=args.fractions,
-        seed=args.seed,
-        seq_id=args.seq_id,
-        seq_cov=args.seq_cov,
-        tm=args.tm,
-        fold_tm=args.fold_tm,
-        structure_action=args.structure_action,
-        fold_novel_search=args.fold_novel_search,
-        mmseqs=args.mmseqs,
-        foldseek=args.foldseek,
-        threads=args.threads,
-        structure_audit=not args.no_structure_audit,
-        max_rounds=args.max_rounds,
-        dry_run=args.dry_run,
-    )
-    _print(document)
-    return 1 if document["status"] == "NOT_CONVERGED" else 0
 
 
 def run_handler(args: argparse.Namespace) -> int:

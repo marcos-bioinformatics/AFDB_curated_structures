@@ -13,7 +13,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 import yaml
@@ -34,16 +36,17 @@ from .config import (
     write_json,
 )
 from .export import (
-    DEFAULT_MIN_MODEL_PLDDT,
+    EXPORT_CONTRACT_SCHEMA_VERSION,
     EXPORT_POLICY,
     PROVENANCE_FILE,
     TRAINING_ORDER,
-    check_min_model_plddt,
     compact_training_backbones,
     export_cif_only,
 )
 from .state import run_lock
 from .universe import (
+    CAP_DEFINITION,
+    CAP_KEY,
     MODEL_RECORD_FIELDS,
     UNIVERSE_KEY,
     assert_same_universe,
@@ -56,7 +59,21 @@ from .universe import (
 BATCH_MANIFEST_SCHEMA = "afdb.production-batch.manifest.v1"
 WORKSPACE_SCHEMA = "afdb.workspace.v1"
 CIF_ONLY_CONFIG_SCHEMA = "afdb.cif-only.production-config.v1"
-DATASET_SCHEMA_VERSION = "afdb.production-dataset.manifest.v1"
+# v2: the models of the dataset are selected by min_model_plddt (selected_models).
+DATASET_SCHEMA_VERSION = "afdb.production-dataset.manifest.v2"
+# afdb batch finalize selects the active models with a mean pLDDT (cif_plddt_mean) of at least
+# min_model_plddt; another threshold only needs another finalize. The selection has one row per
+# model and says where to read it: its training shard (relative to the dataset manifest) and row.
+DEFAULT_MIN_MODEL_PLDDT = 70.0
+SELECTION_COLUMNS = [
+    "model_id",
+    "coordinates_version",
+    "rep_id",
+    "cif_plddt_mean",
+    "batch_id",
+    "shard",
+    "shard_row",
+]
 _BATCH_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 # Status of a COMPLETE batch reopened by `afdb batch run --retry-failed` until it completes again.
 RETRYING = "RETRYING"
@@ -119,8 +136,7 @@ def _download_config() -> dict[str, Any]:
             "requests_per_second": 1,
         },
         "rate_limit": dict(RATE_LIMIT_DEFAULTS),
-        # shard_characters must be 2 (afdb.download.SHARD_CHARACTERS): the parse and the split read
-        # that layout.
+        # shard_characters must be 2 (afdb.download.SHARD_CHARACTERS): the parse reads that layout.
         "storage": {"root": "data/raw/afdb_cif/cif_raw", "shard_characters": 2},
         # Free disk needed: max(minimum_free_disk_gb, pending models x disk_bytes_per_model x
         # disk_safety_factor); the defaults of afdb.download.disk_requirement.
@@ -162,6 +178,26 @@ def _parse_config() -> dict[str, Any]:
     }
 
 
+def check_cap_order(universe_path: Path) -> None:
+    """A universe that left models out by the cap (a cluster with fewer models than its
+    cluster_universe_size) must record that it was capped in the order of this version,
+    CAP_DEFINITION: the order of an earlier version may differ (up to commit a0a7202, each
+    cluster's first models by global rank, a biased sample)."""
+    schema = pq.read_schema(universe_path)
+    if (schema.metadata or {}).get(CAP_KEY) == CAP_DEFINITION.encode() or (
+        "cluster_universe_size" not in schema.names
+    ):
+        return
+    table = pq.read_table(universe_path, columns=["rep_id", "cluster_universe_size"])
+    clusters = table.group_by("rep_id").aggregate([("cluster_universe_size", "max"), ("rep_id", "count")])
+    if pc.any(pc.less(clusters["rep_id_count"], clusters["cluster_universe_size_max"])).as_py():
+        raise PreflightBlocked(
+            f"{universe_path} was capped by an older version, which did not record its cap order (up to "
+            "commit a0a7202, each cluster's first models by global rank, a biased sample): build it "
+            "again with afdb universe --max-members-per-cluster"
+        )
+
+
 def prepare_batch(
     universe_path: Path,
     batch_id: str,
@@ -183,6 +219,7 @@ def prepare_batch(
     batch_root = workspace_root / batch_id
     if batch_root.exists():
         raise FileExistsError(batch_root)
+    check_cap_order(universe_path)
     # `afdb universe` stores the fingerprint of the whole universe; older files carry none.
     production_universe = stored_universe(universe_path)
     if production_universe is None:
@@ -241,8 +278,6 @@ def prepare_batch(
         {
             "schema_version": CIF_ONLY_CONFIG_SCHEMA,
             "training_policy": EXPORT_POLICY,
-            # PARSED_OK models with a lower mean pLDDT are excluded from training (LOW_MODEL_PLDDT).
-            "min_model_plddt": DEFAULT_MIN_MODEL_PLDDT,
             "training_models_per_backbone_shard": 5_000,
             "selection": "batch_selection.parquet",
             "model_metadata": "data/parquet/step3c_model_metadata.parquet",
@@ -260,7 +295,7 @@ def prepare_batch(
         "status": "PREPARED",
         "active_universe": None,
         "excluded_count": None,
-        "training_model_count": None,
+        "active_model_count": None,
         "download_summary": None,
         "parse_summary": None,
         "training_backbone_manifest_path": None,
@@ -342,6 +377,15 @@ def _reasons(entry: Mapping[str, Any]) -> str:
     return ", ".join(f"{reason}: {count}" for reason, count in entry["reasons"].items()) or "none"
 
 
+def coordinates_versions(metadata_path: Path) -> dict[str, int]:
+    """Active models by the AlphaFold DB version of their coordinates (coordinates_version; the
+    model_version of a batch exported before the column, when every file was downloaded)."""
+    names = pq.read_schema(metadata_path).names
+    column = "coordinates_version" if "coordinates_version" in names else "model_version"
+    values = pq.read_table(metadata_path, columns=[column]).column(0).to_pylist()
+    return {version: values.count(version) for version in sorted(set(values))}
+
+
 def unaccepted_transient_failures(manifest: Mapping[str, Any]) -> int:
     """Transient download failures of a COMPLETE batch manifest that were not accepted."""
     failures = manifest["permanent_failures"]
@@ -408,14 +452,20 @@ def complete_batch(batch_root: Path, *, accept_transient_failures: bool = False)
             f"afdb batch run --batch-root {batch_root} --retry-failed later to download them again, or "
             "add --accept-transient-failures to keep them as exclusions and complete the batch"
         )
+    # The export decides: one of an older version (an earlier contract) left out the models under
+    # its min_model_plddt, and afdb batch finalize refuses it until afdb batch run --reexport. The
+    # fields of the older batch manifests go once the export is current.
+    if contract.get("schema_version") == EXPORT_CONTRACT_SCHEMA_VERSION:
+        for key in ("min_model_plddt", "training_model_count"):
+            manifest.pop(key, None)
     manifest.update(
         {
             "status": "COMPLETE",
+            "export_contract_schema": contract.get("schema_version"),
             "active_universe": active,
             "excluded_count": excluded,
-            "training_model_count": active["model_count"],
-            # The training policy of the export (None: an export without the pLDDT policy).
-            "min_model_plddt": contract.get("min_model_plddt"),
+            # Every PARSED_OK model, whatever its pLDDT: afdb batch finalize selects the dataset.
+            "active_model_count": active["model_count"],
             "download_summary": {
                 "success": contract["download_success_count"],
                 "failure": contract["download_failure_count"],
@@ -427,6 +477,8 @@ def complete_batch(batch_root: Path, *, accept_transient_failures: bool = False)
                 "failure": contract["parse_failure_count"],
             },
             "permanent_failures": permanent,
+            # Not all v6 when CIF files of another version were imported (afdb batch import).
+            "coordinates_versions": coordinates_versions(artifacts["metadata_parquet"]),
             "training_backbone_manifest_path": "final/training_backbone_manifest.json",
             "metadata_parquet_path": "final/afdb_cif_only_model_metadata_full.parquet",
             "compact_csv_path": "final/afdb_cif_only_model_metadata_compact.csv.gz",
@@ -512,15 +564,23 @@ def _accepted_download_failures(document: Mapping[str, Any], manifest_path: Path
     }
 
 
+def selection_path(output_path: Path) -> Path:
+    """The selected models of the dataset manifest output_path: <its name>_models.parquet."""
+    return output_path.with_name(f"{output_path.stem}_models.parquet")
+
+
 def finalize_dataset(
     batch_manifest_paths: list[Path],
     production_universe_manifest: Path,
     output_path: Path,
     *,
     source_commit: str,
+    min_model_plddt: float = DEFAULT_MIN_MODEL_PLDDT,
 ) -> dict[str, Any]:
     if not batch_manifest_paths:
         raise ValueError("at least one batch manifest is required")
+    if not 0.0 <= min_model_plddt < 100.0:
+        raise ValueError(f"min_model_plddt outside [0, 100): {min_model_plddt!r}")
     production_universe_manifest = production_universe_manifest.expanduser().resolve()
     output_path = output_path.expanduser().resolve()
     # Every path of the dataset manifest is relative to its own directory.
@@ -533,7 +593,8 @@ def finalize_dataset(
     )
     batches: list[dict[str, Any]] = []
     metadata_paths: list[Path] = []
-    training_shards: list[dict[str, Any]] = []
+    shards: list[dict[str, Any]] = []
+    selections: list[tuple[int, pd.DataFrame]] = []
     requested_total = active_total = excluded_total = 0
     for manifest_path in batch_manifest_paths:
         manifest_path = manifest_path.expanduser().resolve()
@@ -541,6 +602,13 @@ def finalize_dataset(
         document = _read_batch_manifest(manifest_path)
         if document.get("status") != "COMPLETE":
             raise RuntimeError(f"batch is not COMPLETE: {manifest_path}")
+        if document.get("export_contract_schema") != EXPORT_CONTRACT_SCHEMA_VERSION:
+            raise PreflightBlocked(
+                f"{manifest_path}: exported by an older version (export contract "
+                f"{document.get('export_contract_schema') or 'not recorded'}), which may have left out "
+                "low-pLDDT models: export it again first, without any download, with afdb batch run "
+                f"--batch-root {root} --reexport"
+            )
         _assert_batch_of_universe(document, manifest_path, production_universe, production_sha256)
         failures = _accepted_download_failures(document, manifest_path)
         universe = document["universe"]
@@ -566,11 +634,18 @@ def finalize_dataset(
         assert_same_universe(
             active, training_manifest["active_universe"], f"training manifest active universe {manifest_path}"
         )
+        locations = []
         for shard in training_manifest["shards"]:
             shard_path = _resolve_under(training_manifest_path.parent, shard["path"], "training shard")
             if sha256_file(shard_path) != shard["sha256"]:
                 raise RuntimeError(f"bad training shard hash: {shard_path}")
-            training_shards.append(
+            ids = pq.read_table(shard_path, columns=["model_id"]).column(0).to_pylist()
+            locations.append(
+                pd.DataFrame(
+                    {"model_id": ids, "shard": _relative(shard_path, base), "shard_row": range(len(ids))}
+                )
+            )
+            shards.append(
                 {
                     "batch_id": document["batch_id"],
                     "path": _relative(shard_path, base),
@@ -579,6 +654,23 @@ def finalize_dataset(
                     "sha256": shard["sha256"],
                 }
             )
+        columns = ["model_id", "coordinates_version", "rep_id", "cif_plddt_mean"]
+        try:
+            models = pd.concat(locations, ignore_index=True).merge(
+                pq.read_table(metadata, columns=columns).to_pandas(),
+                on="model_id",
+                how="left",
+                validate="one_to_one",
+                indicator=True,
+            )
+        except pd.errors.MergeError as exc:
+            raise IntegrityError(
+                f"{manifest_path}: a model repeated in the training shards or the metadata"
+            ) from exc
+        if not models.pop("_merge").eq("both").all() or len(models) != active["model_count"]:
+            raise IntegrityError(f"{manifest_path}: the training shards and the metadata hold other models")
+        selected = models[models.cif_plddt_mean >= min_model_plddt].assign(batch_id=document["batch_id"])
+        selections.append((int(document["global_rank_start"]), selected))
         requested = int(document["requested_count"])
         excluded = int(document["excluded_count"])
         if requested != active["model_count"] + excluded:
@@ -597,16 +689,10 @@ def finalize_dataset(
                 "active_universe": active,
                 "active_count": active["model_count"],
                 "excluded_count": excluded,
-                "min_model_plddt": document.get("min_model_plddt"),
+                "selected_count": len(selected),
                 "download_failures": failures,
+                "coordinates_versions": coordinates_versions(metadata),
             }
-        )
-    # One dataset, one training policy.
-    thresholds = {item["min_model_plddt"] for item in batches}
-    if len(thresholds) > 1:
-        raise RuntimeError(
-            f"batches exported with different min_model_plddt: "
-            f"{sorted(thresholds, key=lambda value: (value is None, value))}"
         )
     batches.sort(key=lambda item: item["global_rank_start"])
     for previous, current in zip(batches, batches[1:], strict=False):
@@ -620,6 +706,14 @@ def finalize_dataset(
     )
     if global_universe["model_count"] != active_total:
         raise RuntimeError("global active universe count mismatch")
+    # The selected models, in the order of the training shards.
+    selected = pd.concat([frame for _, frame in sorted(selections, key=lambda item: item[0])])
+    if selected.empty:
+        raise RuntimeError(f"no active model has a mean pLDDT of at least {min_model_plddt:g}")
+    selection, selected_universe = selection_path(output_path), universe_fingerprint(selected.model_id)
+    write_parquet_with_universe(
+        selected.loc[:, SELECTION_COLUMNS].reset_index(drop=True), selection, selected_universe
+    )
     manifest = {
         "dataset_schema_version": DATASET_SCHEMA_VERSION,
         "source_commit": source_commit,
@@ -635,7 +729,14 @@ def finalize_dataset(
         "requested_total": requested_total,
         "active_total": active_total,
         "excluded_total": excluded_total,
-        "min_model_plddt": thresholds.pop(),
+        # The dataset: the active models with cif_plddt_mean >= min_model_plddt.
+        "min_model_plddt": min_model_plddt,
+        "selected_total": len(selected),
+        "selected_models": {
+            "path": _relative(selection, base),
+            "sha256": sha256_file(selection),
+            "universe": selected_universe,
+        },
         # Every download failure is an exclusion: definitive ones (the model or version is absent
         # from AlphaFold DB) and transient ones the batch accepted (--accept-transient-failures).
         "download_failures": {
@@ -645,9 +746,15 @@ def finalize_dataset(
         "batches_with_accepted_transient_failures": [
             item["batch_id"] for item in batches if item["download_failures"]["transient_accepted"]
         ],
+        # Active models by the AlphaFold DB version of their coordinates (afdb batch import).
+        "coordinates_versions": {
+            version: sum(item["coordinates_versions"].get(version, 0) for item in batches)
+            for version in sorted({version for item in batches for version in item["coordinates_versions"]})
+        },
         "batches": batches,
-        "training_shard_count": len(training_shards),
-        "training_shards": training_shards,
+        # The shards hold every active model, whatever its pLDDT: the dataset is selected_models.
+        "shard_count": len(shards),
+        "shards": shards,
         "global_active_universe": global_universe,
     }
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -681,24 +788,22 @@ def _cif_only_config(batch_root: Path, manifest: Mapping[str, Any]) -> dict[str,
         raise ConfigurationError(f"unsupported CIF-only config: {path}")
     for key in ("selection", "model_metadata", "canonical_backbone_dir", "output_dir"):
         config[key] = resolve_project_path(batch_root, config[key], key)
-    # Configs written before the pLDDT training policy get its default.
-    try:
-        config["min_model_plddt"] = check_min_model_plddt(
-            config.get("min_model_plddt", DEFAULT_MIN_MODEL_PLDDT)
-        )
-    except ValueError as exc:
-        raise ConfigurationError(f"{path}: {exc}") from exc
     return config
+
+
+def _refuse_after_pae(batch_root: Path, what: str) -> None:
+    """The outputs of the PAE step 4 were built on those that `what` changes."""
+    step4 = [name for name in STEP4_PATHS if (batch_root / name).exists()]
+    if step4:
+        raise PreflightBlocked(
+            f"the PAE step 4 was built on the outputs that {what} changes: remove {', '.join(step4)} "
+            "and the other step-4 outputs first, and run afdb batch pae again afterwards"
+        )
 
 
 def _reopen(batch_root: Path, manifest: Mapping[str, Any], **_: bool) -> str:
     """The first stage of a retry: a COMPLETE batch becomes RETRYING until it completes again."""
-    step4 = [name for name in STEP4_PATHS if (batch_root / name).exists()]
-    if step4:
-        raise PreflightBlocked(
-            f"the PAE step 4 was built on the outputs that a retry changes: remove {', '.join(step4)} "
-            "and the other step-4 outputs first, and run afdb batch pae again afterwards"
-        )
+    _refuse_after_pae(batch_root, "a retry")
     if manifest["status"] != "COMPLETE":
         return f"{manifest['status']} batch"
     _replace_manifest(batch_root / "batch_manifest.json", {**manifest, "status": RETRYING})
@@ -787,14 +892,10 @@ def _export(batch_root: Path, manifest: Mapping[str, Any], **_: bool) -> str:
         config["model_metadata"],
         config["canonical_backbone_dir"],
         config["output_dir"],
-        min_model_plddt=config["min_model_plddt"],
         # The download and parse states, for the exclusion reasons, are those of this batch.
         batch_root=batch_root,
     )
-    return (
-        f"{result['model_count']} training, {result['excluded_model_count']} excluded "
-        f"({result['low_model_plddt_count']} with mean pLDDT < {result['min_model_plddt']:g})"
-    )
+    return f"{result['model_count']} active, {result['excluded_model_count']} excluded"
 
 
 def _compact(batch_root: Path, manifest: Mapping[str, Any], *, retry_failed: bool = False, **_: bool) -> str:
@@ -901,9 +1002,9 @@ def run_batch(
     marks it COMPLETE again with the new counts. A RETRYING batch goes on with its retry.
 
     reexport (afdb batch run --reexport) exports, compacts and completes a COMPLETE batch again
-    from its parsed models, without downloading or parsing anything: it applies an edited
-    config/cif_only_export.yaml (min_model_plddt). The batch is RETRYING meanwhile, and the
-    transient download failures it had accepted stay accepted.
+    from its parsed models, without downloading or parsing anything: a batch exported by an older
+    version gets the export of this one. The batch is RETRYING meanwhile, and the transient
+    download failures it had accepted stay accepted.
 
     Transient download failures (afdb.download.failure_class) stop the batch at the complete
     stage, exit 3, unless accept_transient_failures; on a COMPLETE batch that holds unaccepted
@@ -957,3 +1058,30 @@ def run_batch(
         lines += _failure_hint(manifest_path)
     print("\n".join([f"batch {manifest['batch_id']}: {status}", *lines]))
     return code
+
+
+# Bulk downloads: the files of a batch, to fetch them outside the pipeline, and their import.
+def _model_input_config(batch_root: Path) -> dict[str, Any]:
+    manifest = _read_batch_manifest(batch_root / "batch_manifest.json")
+    return _stage_config(batch_root, manifest, "download_config", "step3_download", ("inputs.model_level",))
+
+
+def batch_files(batch_root: Path) -> Any:
+    """afdb batch files: the table of afdb.download.batch_files."""
+    from .download import batch_files
+
+    batch_root = batch_root.expanduser().resolve()
+    return batch_files(batch_root, _model_input_config(batch_root))
+
+
+def import_batch_files(batch_root: Path, source: Path, *, allow_v4: bool = False) -> dict[str, Any]:
+    """afdb batch import: afdb.download.import_files under the batch lock."""
+    from .download import import_files
+
+    batch_root, source = batch_root.expanduser().resolve(), source.expanduser().resolve()
+    if not source.is_dir():
+        raise FileNotFoundError(f"not a directory: {source}")
+    _refuse_after_pae(batch_root, "an import")
+    config = _model_input_config(batch_root)
+    with run_lock(batch_root, "import") as process_lock:
+        return import_files(batch_root, config, process_lock, source, allow_v4=allow_v4)

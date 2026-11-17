@@ -13,6 +13,9 @@ model is PENDING, VALIDATED (with the size and sha256 of the stored file and the
 JSON), FAILED (definitive: HTTP 404 or 410, or an invalid document; kept) or RETRY (any other
 failure; the next run downloads it again). A resume downloads the PENDING and RETRY models and the
 VALIDATED ones whose file is missing or changed size, and nothing else.
+
+The PAE of coordinates of another version than the model's (v4, afdb batch import --allow-v4) is
+never downloaded: the file imported with them is validated and recorded instead (adopt).
 """
 
 from __future__ import annotations
@@ -125,6 +128,26 @@ def store(data: bytes, final: Path, expected_length: int) -> dict[str, Any]:
         "gzip_bytes": len(packed),
         "gzip_sha256": hashlib.sha256(packed).hexdigest(),
         "json_sha256": hashlib.sha256(data).hexdigest(),
+    }
+
+
+def adopt(path: Path, expected_length: int) -> dict[str, Any]:
+    """The outcome of a PAE file stored by afdb batch import: VALIDATED with its sizes and hashes,
+    or FAILED and why."""
+    try:
+        packed = path.read_bytes()
+        data = gzip.decompress(packed)
+        load_matrix(data, expected_length)
+    except PaeInvalid as exc:
+        return {"state": FAILED, "reason": str(exc)}
+    except (OSError, EOFError) as exc:
+        return {"state": FAILED, "reason": f"STORED_FILE_INVALID:{type(exc).__name__}"}
+    sha256 = {name: hashlib.sha256(raw).hexdigest() for name, raw in (("gzip", packed), ("json", data))}
+    return {
+        "state": VALIDATED,
+        "gzip_bytes": len(packed),
+        "gzip_sha256": sha256["gzip"],
+        "json_sha256": sha256["json"],
     }
 
 
@@ -254,8 +277,8 @@ async def _download_all(todo: pd.DataFrame, storage: Path, state: DownloadState)
     async def worker(client: httpx.AsyncClient) -> None:
         for row in rows:
             url, final = (
-                pae_url(row.model_id, row.model_version),
-                pae_path(storage, row.model_id, row.model_version),
+                pae_url(row.model_id, row.pae_version),
+                pae_path(storage, row.model_id, row.pae_version),
             )
             state.record(row.model_id, **await _one(client, throttle, url, final, int(row.expected_length)))
             progress.update()
@@ -275,11 +298,13 @@ async def _download_all(todo: pd.DataFrame, storage: Path, state: DownloadState)
 
 
 def download(batch_root: Path, eligible: pd.DataFrame, universe: Mapping[str, Any]) -> dict[str, Any]:
-    """Download the PAE of the eligible models (model_id, model_version, expected_length) that the
-    state does not hold yet. Returns the state rows and the counts of this run; raises
-    RuntimeFailure while transient failures remain, which the next run retries."""
+    """Download the PAE of the eligible models (model_id, model_version, pae_version,
+    expected_length) that the state does not hold yet; one of another version than the model's was
+    imported with its coordinates and is only validated (adopt). Returns the state rows and the
+    counts of this run; raises RuntimeFailure while transient failures remain, which the next run
+    retries."""
     storage = batch_root / STORAGE
-    versions = dict(zip(eligible.model_id, eligible.model_version, strict=True))
+    versions = dict(zip(eligible.model_id, eligible.pae_version, strict=True))
     with DownloadState(batch_root / DOWNLOAD_STATE) as state:
         state.prepare(universe, eligible.model_id)
 
@@ -295,6 +320,11 @@ def download(batch_root: Path, eligible: pd.DataFrame, universe: Mapping[str, An
         )
         pending = {row["model_id"] for row in state.rows() if row["state"] == PENDING}
         todo = eligible[eligible.model_id.isin(pending)]
+        imported = todo.pae_version.ne(todo.model_version)
+        for row in todo[imported].itertuples(index=False):
+            path = pae_path(storage, row.model_id, row.pae_version)
+            state.record(row.model_id, **adopt(path, int(row.expected_length)))
+        todo = todo[~imported]
         if len(todo):
             required = disk_requirement(len(todo), None)["required_free_disk_bytes"]
             free = shutil.disk_usage(batch_root).free

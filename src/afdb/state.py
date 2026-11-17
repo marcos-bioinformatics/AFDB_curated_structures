@@ -212,6 +212,29 @@ DOWNLOAD_COLUMNS = [
     "error_message",
     "local_path",
 ]
+# resolution_mode of a CIF file imported by afdb batch import: IMPORTED_V<its AlphaFold DB version>.
+IMPORTED = "IMPORTED_V"
+
+
+def coordinates_version(resolution_mode: Any, model_version: Any) -> str:
+    """The AlphaFold DB version of a model's stored CIF file: that of an imported file
+    (resolution_mode IMPORTED_V<n>), otherwise the model's own model_version."""
+    mode = resolution_mode if isinstance(resolution_mode, str) else ""
+    return mode[len(IMPORTED) :] if mode.startswith(IMPORTED) else str(model_version)
+
+
+def coordinates_versions(path: Path) -> dict[str, str]:
+    """model_id -> coordinates_version of every model of the download state at path ({} without
+    one), read without writing anything."""
+    path = Path(path).resolve()
+    if not path.is_file():
+        return {}
+    connection = read_only(path)
+    try:
+        query = connection.execute("SELECT model_id, resolution_mode, model_version FROM downloads")
+        return {model_id: coordinates_version(mode, version) for model_id, mode, version in query}
+    finally:
+        connection.close()
 
 
 class DownloadState(_State):
@@ -414,15 +437,20 @@ class ParseState(_State):
         return found
 
 
+def read_only(path: Path) -> sqlite3.Connection:
+    """A read-only connection to a state that creates no -wal or -shm file when it can: without
+    a -wal file the database file is complete (immutable); with one, it holds commits too."""
+    immutable = "" if path.with_name(path.name + "-wal").exists() else "&immutable=1"
+    return sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro{immutable}", uri=True, timeout=5.0)
+
+
 def parse_outcome_count(path: Path) -> int:
     """Models of the parse state at path that already have an outcome; 0 without a state."""
     path = Path(path).resolve()
     if not path.is_file():
         return 0
-    # Read without creating -wal/-shm files: the caller holds the run lock, so nobody writes the
-    # state, and without a -wal file the database file is complete (immutable).
-    immutable = "" if path.with_name(path.name + "-wal").exists() else "&immutable=1"
-    connection = sqlite3.connect(f"{path.as_uri()}?mode=ro{immutable}", uri=True, timeout=5.0)
+    # The caller holds the run lock, so nobody writes the state.
+    connection = read_only(path)
     try:
         marks = ",".join("?" * len(PARSE_OUTCOME_STATES))
         return int(

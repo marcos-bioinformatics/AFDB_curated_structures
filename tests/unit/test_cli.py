@@ -42,8 +42,8 @@ def test_environment_pins_the_lower_bounds_of_pyproject() -> None:
     for requirement in requirements:
         name, lower = re.fullmatch(r"([A-Za-z0-9_-]+)>=([0-9.]+)(,<[0-9.]+)?", requirement).group(1, 2)
         assert pins[conda_names.get(name, name)] == lower, requirement
-    # The external tools are pinned too.
-    assert {"dssp", "mmseqs2", "foldseek"} <= set(pins)
+    # The external tool is pinned too.
+    assert "dssp" in pins
 
 
 @pytest.mark.parametrize(
@@ -56,10 +56,11 @@ def test_environment_pins_the_lower_bounds_of_pyproject() -> None:
         ["batch", "--help"],
         ["batch", "prepare", "--help"],
         ["batch", "run", "--help"],
+        ["batch", "files", "--help"],
+        ["batch", "import", "--help"],
         ["batch", "complete", "--help"],
         ["batch", "pae", "--help"],
         ["batch", "finalize", "--help"],
-        ["split", "--help"],
     ],
 )
 def test_help_tree(args: list[str]) -> None:
@@ -72,6 +73,8 @@ def test_help_tree(args: list[str]) -> None:
     "args",
     [
         ["unknown"],
+        # No train/validation/test split: that is the user's own tool's job.
+        ["split", "--help"],
         # The stages of a batch run only through afdb batch run: no command of their own.
         ["step3", "download-cif", "--config", "x"],
         ["step3", "parse-cif", "--config", "x"],
@@ -88,6 +91,7 @@ def test_help_tree(args: list[str]) -> None:
         + ["--workspace-root", "w"],
         ["members", "--source-dir", "s", "--output-dir", "o", "--threads", "0"],
         ["universe", "--output-dir", "o", "--accessions", "a", "--source-commit", "c", "--threads", "x"],
+        ["universe", "--output-dir", "o", "--accessions", "a", "--source-commit", "c", "--min-length", "0"],
     ],
 )
 def test_argument_errors_are_two(args: list[str]) -> None:

@@ -191,9 +191,9 @@ def parse(batch_root: Path, eligibility: pd.DataFrame, rows: list[Mapping[str, A
     ]
     jobs = [
         (str(pae_path(storage, model_id, version)), int(length), downloads[model_id]["gzip_sha256"])
-        for model_id, version, length in validated[
-            ["model_id", "model_version", "expected_length"]
-        ].itertuples(index=False)
+        for model_id, version, length in validated[["model_id", "pae_version", "expected_length"]].itertuples(
+            index=False
+        )
     ]
     results = dict(zip(validated.model_id, _parse_all(jobs), strict=True))
     bad = {model_id: result for model_id, result in results.items() if isinstance(result, str)}

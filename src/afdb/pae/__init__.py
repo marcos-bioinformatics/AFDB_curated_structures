@@ -17,8 +17,8 @@ from ..download import validate_url
 
 # Recorded in pae_manifest.json and in the schema metadata of the output table.
 PIPELINE_VERSION = "step4-pae-3.0.0"
-# AlphaFold DB PAE files of models longer than this are not downloaded (the universe stops at
-# 1,200 residues too).
+# AlphaFold DB PAE files of models longer than this are not downloaded (the default maximum length
+# of the universe).
 MAX_MODEL_LENGTH = 1200
 STORAGE = "data/raw/afdb_pae/json_gz"
 # The download state and the lock of the step; afdb.batch refuses a retry of the core batch once

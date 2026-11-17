@@ -169,11 +169,12 @@ def test_download_failure_is_excluded_and_reconciled(tmp_path: Path) -> None:
     assert contract["parent_and_active_universe_equal"] is False
 
 
-def test_warnings_are_excluded_by_training_policy(tmp_path: Path) -> None:
+def test_warnings_are_parse_exclusions(tmp_path: Path) -> None:
     result, output, contract, _ = _export(tmp_path, ["PARSED_OK"] * 8 + ["PARSED_WITH_WARNINGS"] * 2)
     exclusions = pd.read_parquet(output / "cif_only_exclusions.parquet")
     assert result["model_count"] == 8
-    assert set(exclusions.exclusion_stage) == {"training_policy"}
+    assert set(exclusions.exclusion_stage) == {"parse"}
+    assert set(exclusions.exclusion_reason) == {"PARSED_WITH_WARNINGS"}
     assert contract["parsed_with_warnings_count"] == 2
 
 
@@ -190,7 +191,7 @@ def test_mixed_exclusions_reconcile_exactly(tmp_path: Path) -> None:
     exclusions = pd.read_parquet(output / "cif_only_exclusions.parquet")
     assert len(exclusions) == 3
     assert len(statuses) == result["model_count"] + len(exclusions)
-    assert set(exclusions.exclusion_stage) == {"download", "parse", "training_policy"}
+    assert exclusions.exclusion_stage.value_counts().to_dict() == {"download": 1, "parse": 2}
     assert contract["training_eligible_count"] == 7
 
 
@@ -351,7 +352,7 @@ def test_residue_plddt_float32_supports_dynamic_masks(tmp_path: Path) -> None:
     assert (plddt >= 80).tolist() == [True, True]
 
 
-# Training policy: minimum mean pLDDT per model (B3).
+# Every PARSED_OK model is active, whatever its pLDDT: afdb batch finalize selects by it.
 PLDDT_STATUSES = ["PARSED_OK"] * 4 + ["PARSED_WITH_WARNINGS", "FILE_MISSING"]
 PLDDT_MEANS = [69.99, 70.0, 85.0, 50.0, 40.0, 85.0]
 
@@ -360,53 +361,22 @@ def _exclusions(output: Path) -> pd.DataFrame:
     return pd.read_parquet(output / "cif_only_exclusions.parquet").set_index("model_id")
 
 
-def test_models_below_the_mean_plddt_threshold_leave_training(tmp_path: Path) -> None:
+def test_every_parsed_ok_model_is_active_whatever_its_plddt(tmp_path: Path) -> None:
     selection, models, backbone, _ = _inputs(tmp_path, PLDDT_STATUSES, PLDDT_MEANS)
     output = tmp_path / "final"
     result = MODULE.export_cif_only(selection, models, backbone, output)
     contract = json.loads((output / "cif_only_export_contract.json").read_text())
-    # The boundary: 70.0 stays, 69.99 goes; only PARSED_OK models are tested against it.
-    full = pd.read_parquet(result["full_parquet"])
-    assert full.model_id.tolist() == ["AF-P2-F1", "AF-P3-F1"]
-    exclusions = _exclusions(output)
-    low = exclusions.loc[["AF-P1-F1", "AF-P4-F1"]]
-    assert low.exclusion_stage.eq("training_policy").all()
-    assert low.exclusion_reason.eq(MODULE.LOW_MODEL_PLDDT).all()
-    assert low.cif_parse_status.eq("PARSED_OK").all()
-    # Models excluded for another reason keep it, whatever their pLDDT.
-    assert exclusions.loc["AF-P5-F1", "exclusion_reason"] == "PARSED_WITH_WARNINGS"
-    assert exclusions.loc["AF-P6-F1", "exclusion_stage"] == "download"
-    assert len(full) + len(exclusions) == len(PLDDT_STATUSES)
-    assert contract["min_model_plddt"] == result["min_model_plddt"] == MODULE.DEFAULT_MIN_MODEL_PLDDT == 70.0
-    assert contract["low_model_plddt_count"] == 2 and contract["training_eligible_count"] == 2
-    assert contract["schema_version"] == "afdb.cif-only-export.contract.v2"
-    # The quality metrics of the excluded models stay in the Step 3 metadata.
-    assert pd.read_parquet(models).set_index("model_id").plddt_mean["AF-P1-F1"] == 69.99
-
-
-@pytest.mark.parametrize(
-    ("threshold", "active"),
-    [
-        (0.0, ["AF-P1-F1", "AF-P2-F1", "AF-P3-F1", "AF-P4-F1"]),
-        (69.99, ["AF-P1-F1", "AF-P2-F1", "AF-P3-F1"]),
-        (80, ["AF-P3-F1"]),
-    ],
-)
-def test_the_mean_plddt_threshold_is_configurable(tmp_path: Path, threshold: float, active: list) -> None:
-    selection, models, backbone, _ = _inputs(tmp_path, PLDDT_STATUSES, PLDDT_MEANS)
-    result = MODULE.export_cif_only(
-        selection, models, backbone, tmp_path / "final", min_model_plddt=threshold
-    )
-    assert pd.read_parquet(result["full_parquet"]).model_id.tolist() == active
-    assert result["min_model_plddt"] == float(threshold)
-    assert result["low_model_plddt_count"] == 4 - len(active)
-
-
-@pytest.mark.parametrize("threshold", [-1, 100, "70", None, True])
-def test_invalid_mean_plddt_thresholds_fail(tmp_path: Path, threshold) -> None:
-    selection, models, backbone, _ = _inputs(tmp_path, ["PARSED_OK"])
-    with pytest.raises(ValueError, match="min_model_plddt"):
-        MODULE.export_cif_only(selection, models, backbone, tmp_path / "final", min_model_plddt=threshold)
+    full = pd.read_parquet(result["full_parquet"]).set_index("model_id")
+    assert full.cif_plddt_mean.to_dict() == {
+        "AF-P1-F1": 69.99,
+        "AF-P2-F1": 70.0,
+        "AF-P3-F1": 85.0,
+        "AF-P4-F1": 50.0,
+    }
+    assert _exclusions(output).exclusion_stage.to_dict() == {"AF-P5-F1": "parse", "AF-P6-F1": "download"}
+    assert contract["schema_version"] == "afdb.cif-only-export.contract.v3"
+    assert contract["training_eligible_count"] == 4
+    assert not {"min_model_plddt", "low_model_plddt_count"} & (set(contract) | set(result))
 
 
 def test_parsed_ok_model_without_mean_plddt_fails(tmp_path: Path) -> None:

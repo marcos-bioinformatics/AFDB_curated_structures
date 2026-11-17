@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
-# Reproduce the demonstration run of examples/README.md: one batch of the first 200 models of
-# the production universe, finalized into a dataset manifest and split into train/val/test.
+# Reproduce the run of examples/README.md: one batch of the first 200 models of a universe
+# (examples/ used the one capped at one model per cluster, _k1), finalized into a dataset manifest
+# and its selected models.
 #
-#   AFDB_UNIVERSE=OUT/afdb_production_model_universe_avgplddt_gt85.parquet \
+#   AFDB_UNIVERSE=OUT/afdb_production_model_universe_avgplddt_gt85_k1.parquet \
+#   AFDB_UNIVERSE_MANIFEST=OUT/production_universe_manifest_k1.json \
 #       bash examples/run_demo.sh [WORK]
 #
 # WORK is the workspace root (default ./afdb_demo). Environment, defaults in brackets:
@@ -10,13 +12,11 @@
 #   AFDB_UNIVERSE_MANIFEST  its production_universe_manifest.json [next to AFDB_UNIVERSE]
 #   AFDB_DEMO_COUNT         models in the batch [200]
 #   AFDB_BATCH_ID           batch id [b000]
-#   MMSEQS, FOLDSEEK        executables of the split audit [mmseqs, foldseek]
-#   AFDB_THREADS            threads of the split searches [8]
 #   AFDB_SOURCE_COMMIT      commit recorded by finalize [git rev-parse --short HEAD]
 #   AFDB_ACCEPT_TRANSIENT   1: accept the transient download failures left after the retry [0]
 #
-# Needs network access to AlphaFold DB (about 50 MB of CIF files for 200 models), `afdb` and
-# `mkdssp` on PATH. Every command writes WORK/logs/<step>.out and .err; WORK/logs/timings.tsv
+# Needs network access to AlphaFold DB (CIF files of the first 200 models: 26 MB in the _k1
+# universe, 49 MB in the uncapped one), `afdb` and `mkdssp` on PATH. Every command writes WORK/logs/<step>.out and .err; WORK/logs/timings.tsv
 # holds the wall time and exit code of each step.
 set -uo pipefail
 
@@ -24,9 +24,6 @@ set -uo pipefail
 UNIVERSE_MANIFEST=${AFDB_UNIVERSE_MANIFEST:-$(dirname "$AFDB_UNIVERSE")/production_universe_manifest.json}
 COUNT=${AFDB_DEMO_COUNT:-200}
 BATCH_ID=${AFDB_BATCH_ID:-b000}
-MMSEQS=${MMSEQS:-mmseqs}
-FOLDSEEK=${FOLDSEEK:-foldseek}
-THREADS=${AFDB_THREADS:-8}
 SOURCE_COMMIT=${AFDB_SOURCE_COMMIT:-$(git -C "$(dirname "$0")" rev-parse --short HEAD 2>/dev/null || echo unknown)}
 WORK=${1:-./afdb_demo}
 BATCH=$WORK/$BATCH_ID
@@ -75,7 +72,5 @@ fi
 run_step finalize afdb batch finalize --batch-manifest "$BATCH/batch_manifest.json" \
     --production-universe-manifest "$UNIVERSE_MANIFEST" --output "$WORK/dataset_manifest.json" \
     --source-commit "$SOURCE_COMMIT" || exit
-run_step split afdb split --universe "$AFDB_UNIVERSE" --out "$WORK/split" --batch-root "$BATCH" \
-    --mmseqs "$MMSEQS" --foldseek "$FOLDSEEK" --threads "$THREADS" || exit
 cat "$LOGS/batch_run.out"
 [ ! -f "$LOGS/batch_retry.out" ] || cat "$LOGS/batch_retry.out"

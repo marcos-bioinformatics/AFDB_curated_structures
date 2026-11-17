@@ -563,7 +563,7 @@ def _run_clean(base: Path, monkeypatch) -> tuple[Path, dict[str, Any], OfflineGu
     _install_offline_guard(monkeypatch, guard)
     assert _batch_run(root) == 0
     manifest = _manifest(root)
-    assert (manifest["status"], manifest["training_model_count"], manifest["excluded_count"]) == (
+    assert (manifest["status"], manifest["active_model_count"], manifest["excluded_count"]) == (
         "COMPLETE",
         7,
         0,

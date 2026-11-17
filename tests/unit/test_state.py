@@ -19,6 +19,7 @@ from afdb.state import (
     DownloadState,
     ParseState,
     assert_run_lock,
+    coordinates_versions,
     parse_outcome_count,
     run_lock,
     transaction,
@@ -158,6 +159,24 @@ def test_failed_transaction_rolls_back_every_write(tmp_path: Path, failure: Base
             raise failure
         assert not state.con.in_transaction
     assert [row[8] for row in rows(path, "downloads")] == ["PENDING"]
+
+
+def test_coordinates_versions_read_the_commits_still_in_the_wal(tmp_path: Path) -> None:
+    # One reader of the download state for the import, the export and the PAE step: an imported
+    # v4 file is v4 even while its commit is only in the -wal file of an open writer.
+    path = tmp_path / "download.sqlite"
+    seed = [
+        {**row, "sample_group": "FULL_UNIVERSE", "concurrency_block": "FULL"}
+        for row in models().to_dict("records")
+    ]
+    with DownloadState(path) as state:
+        state.seed(seed)
+        state.update(seed[0]["model_id"], state="DOWNLOADED_UNPARSED", resolution_mode="IMPORTED_V4")
+        assert path.with_name(path.name + "-wal").exists()
+        versions = coordinates_versions(path)
+    assert versions[seed[0]["model_id"]] == "4"
+    assert {versions[row["model_id"]] for row in seed[1:]} == {str(row["model_version"]) for row in seed[1:]}
+    assert coordinates_versions(tmp_path / "missing.sqlite") == {}
 
 
 def test_download_sync_refuses_foreign_ids_without_writing(tmp_path: Path) -> None:
