@@ -172,8 +172,13 @@ fetch them in bulk and import them. v4 files are imported only with `afdb batch 
   of step 5 uses each model's own coordinates.
 - **Monomers only.** Models with more than one chain, chain breaks or a length that does not match
   their record are left out. Signal peptides and transmembrane segments are not annotated.
-- **v4 PAE files** are not on the EBI file server: a v4 model has a PAE only if you import its v4
-  file.
+- **Imported v4 files.** The universe is chosen from the v6 clusters, and the pipeline downloads
+  only v6. A v4 file you import with `--allow-v4` may not be the v6 model: some models were
+  predicted again for v6, and a model missing from the AFDB list of changes is not proof that both
+  versions are the same. Imported v4 models keep `coordinates_version` 4 in `models.parquet` and are
+  counted in `dataset.json`; drop them if you need v6 only. v4 PAE files are not on the EBI file
+  server, so a v4 model has a PAE only if you import its v4 PAE file. The v4 import is covered by
+  the tests and the version check was run on real v4 files, but no end-to-end run has used them.
 
 ## Data sources and terms of use
 
