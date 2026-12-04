@@ -36,8 +36,8 @@ extracts their quality information and leaves the final filter to you. One comma
 Linux x86-64 or WSL2 and [conda](https://conda-forge.org/download/) or miniforge.
 
 ```bash
-git clone https://github.com/marcos-bioinformatics/afdb-curated-structures.git
-cd afdb-curated-structures
+git clone https://github.com/marcos-bioinformatics/AFDB_curated_structures.git
+cd AFDB_curated_structures
 conda env create -f environment.yml   # Python 3.11 and DSSP (mkdssp)
 conda activate afdb
 pip install -e .
@@ -197,4 +197,4 @@ et al., 2025) and GEMMI (Wojdyr, 2022). [CITATION.cff](CITATION.cff) has every r
 If you use afdb-curated-structures, please cite it as described in [CITATION.cff](CITATION.cff)
 (GitHub shows it under *Cite this repository*). The code is released under the
 [MIT License](LICENSE). Questions and bug reports:
-[GitHub issues](https://github.com/marcos-bioinformatics/afdb-curated-structures/issues).
+[GitHub issues](https://github.com/marcos-bioinformatics/AFDB_curated_structures/issues).

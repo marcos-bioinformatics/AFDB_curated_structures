@@ -5,5 +5,5 @@ __version__ = "1.0.0"
 # User-Agent of every request to AlphaFold DB.
 USER_AGENT = (
     f"afdb-curated-structures/{__version__} "
-    "(+https://github.com/marcos-bioinformatics/afdb-curated-structures)"
+    "(+https://github.com/marcos-bioinformatics/AFDB_curated_structures)"
 )

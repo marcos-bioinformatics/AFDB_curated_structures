@@ -12,7 +12,7 @@ authors:
   - alias: marcos-bioinformatics
 version: 1.0.0
 license: MIT
-repository-code: "https://github.com/marcos-bioinformatics/afdb-curated-structures"
+repository-code: "https://github.com/marcos-bioinformatics/AFDB_curated_structures"
 keywords:
   - AlphaFold DB
   - protein structure

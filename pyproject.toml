@@ -51,9 +51,9 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/marcos-bioinformatics/afdb-curated-structures"
-Repository = "https://github.com/marcos-bioinformatics/afdb-curated-structures"
-Issues = "https://github.com/marcos-bioinformatics/afdb-curated-structures/issues"
+Homepage = "https://github.com/marcos-bioinformatics/AFDB_curated_structures"
+Repository = "https://github.com/marcos-bioinformatics/AFDB_curated_structures"
+Issues = "https://github.com/marcos-bioinformatics/AFDB_curated_structures/issues"
 
 [project.scripts]
 afdb = "afdb.cli:main"
